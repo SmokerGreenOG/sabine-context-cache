@@ -1,0 +1,1233 @@
+"""
+Context pack builder.
+
+Builds task-specific context packs for LLMs with token budget awareness.
+Supports debug, security, refactor, docs, tests, and query modes.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .cache_db import CacheDB
+from .config import Config
+from .token_estimator import TokenEstimator
+
+
+class PackBuilder:
+    """Builds context packs for LLM consumption."""
+
+    def __init__(self, config: Config, db: CacheDB):
+        self.config = config
+        self.db = db
+        self.estimator = TokenEstimator(config.get("tokenPerChar", 0.25))
+
+    def _source_path(self, file_row: dict[str, Any]) -> str:
+        candidate = (
+            self.config.project_root / str(file_row.get("rel_path", ""))
+        ).resolve()
+        try:
+            candidate.relative_to(self.config.project_root)
+        except ValueError:
+            return ""
+        return str(candidate) if candidate.is_file() else ""
+
+    def build(
+        self,
+        mode: str = "general",
+        query: str = "",
+        max_tokens: int = 0,
+        output_format: str = "markdown",
+        include_snippets: bool = False,
+    ) -> dict[str, Any]:
+        """Build a context pack.
+
+        Args:
+            mode: One of 'debug', 'security', 'refactor', 'docs', 'tests', 'general'.
+            query: Optional search query.
+            max_tokens: Token budget (0 = use config default).
+            output_format: 'markdown', 'json', or 'text'.
+            include_snippets: If True, include small code excerpts for risk/query files.
+
+        Returns:
+            Dict with pack content, metadata, and file path.
+        """
+        t_start = time.monotonic()
+        budget = max_tokens or self.config.get("defaultTokenBudget", 12000)
+        pack_name = f"{mode}-{query}" if query else mode
+        pack_name = pack_name.replace(" ", "-").replace("/", "-")
+
+        # Auto-import graph data to ensure relationships are current
+        from .graph_importer import GraphImporter
+
+        GraphImporter(self.config, self.db).try_import()
+
+        # Select files based on mode
+        selected_files = self._select_files(mode, query, budget)
+
+        # A pack without summaries is not usable context and must never claim savings.
+        missing_summaries = [
+            item.get("rel_path") or "unknown"
+            for item in selected_files
+            if not (item.get("short_summary") or item.get("detailed_summary"))
+        ]
+        if missing_summaries:
+            preview = ", ".join(missing_summaries[:5])
+            raise ValueError(
+                "Context pack is incomplete: summaries are required before packing. "
+                "Run context-cache summarize and retry. Missing: " + preview
+            )
+
+        # Estimate tokens ONCE — honest full-source comparison
+        all_abs_paths = [
+            path for item in selected_files if (path := self._source_path(item))
+        ]
+        excluded_count = self.db.count_files() - len(selected_files)
+        budget_report = self.estimator.budget_report(
+            selected_files,
+            excluded_count=excluded_count,
+            budget=budget,
+            all_file_paths=all_abs_paths,
+        )
+
+        # Compute final metrics before rendering so on-disk content and returned data agree.
+        budget_report["cache_reuse_pct"] = self._calc_reuse_pct()
+        budget_report["elapsed_sec"] = round(time.monotonic() - t_start, 2)
+
+        # Build the pack content (pass budget_report to avoid recomputation)
+        content = self._build_content(
+            selected_files,
+            mode,
+            query,
+            budget,
+            output_format,
+            include_snippets,
+            budget_report,
+            excluded_count,
+        )
+
+        # Save to file
+        output_path = self._save_pack(pack_name, content, output_format)
+
+        # Generate skill output
+        skill_outputs = self.generate_skill_output(
+            {
+                "content": content,
+                "budget_report": budget_report,
+            }
+        )
+
+        # Record in DB
+        self.db.save_pack(
+            {
+                "name": pack_name,
+                "mode": mode,
+                "query": query,
+                "token_estimate": budget_report["estimated_tokens"],
+                "token_budget": budget,
+                "file_count": len(selected_files),
+                "output_path": str(output_path),
+            }
+        )
+
+        elapsed = round(time.monotonic() - t_start, 2)
+
+        return {
+            "name": pack_name,
+            "mode": mode,
+            "query": query,
+            "content": content,
+            "output_path": str(output_path),
+            "skill_outputs": {k: str(v) for k, v in skill_outputs.items()},
+            "file_count": len(selected_files),
+            "budget_report": budget_report,
+            "elapsed_sec": elapsed,
+        }
+
+    def _select_files(self, mode: str, query: str, budget: int) -> list[dict[str, Any]]:
+        """Select files relevant to the given mode and query.
+
+        Now uses database relationships to include related files
+        (dependencies, tests, reverse dependencies) intelligently.
+        """
+        all_files = self._get_all_cached_files()
+
+        if not all_files:
+            return []
+
+        # Filter out meta-files that should not be in packs
+        # (graph.json, config files are metadata, not project content)
+        if mode not in ("docs", "general"):
+            all_files = self._filter_meta_files(all_files)
+
+        # Build path index for fast lookup
+        path_index = {f["rel_path"]: f for f in all_files}
+
+        # If query provided, search first
+        if query:
+            query_matches = self.db.search_files(query, limit=100)
+            query_paths = {f["rel_path"] for f in query_matches}
+            # Prioritize query matches
+            prioritized = [f for f in all_files if f["rel_path"] in query_paths]
+            remaining = [f for f in all_files if f["rel_path"] not in query_paths]
+            all_files = prioritized + remaining
+
+        # Mode-specific filtering and sorting
+        if mode == "debug":
+            all_files = self._prioritize_debug(all_files)
+            if query:
+                all_files = self._prioritize_tests_for_query(all_files, query)
+        elif mode == "security":
+            all_files = self._prioritize_security(all_files)
+        elif mode == "refactor":
+            all_files = self._prioritize_refactor(all_files)
+        elif mode == "docs":
+            all_files = self._prioritize_docs(all_files)
+        elif mode == "tests":
+            all_files = self._prioritize_tests(all_files)
+
+        # Apply composite relevance scoring as final sort layer
+        all_files = sorted(
+            all_files,
+            key=lambda f: self._compute_relevance_score(f, query, mode),
+            reverse=True,
+        )
+
+        # Apply token budget to get initial selection
+        selected = self._apply_budget(all_files, budget)
+
+        # EXPAND: include related files from relationships
+        selected = self._expand_with_relationships(
+            selected, path_index, all_files, budget
+        )
+
+        return selected
+
+    def _filter_meta_files(self, files: list[dict]) -> list[dict]:
+        """Remove meta/config files that shouldn't be in focused packs."""
+        meta_patterns = [
+            "graph.json",
+            "GRAPH_REPORT.md",
+            "graph.html",
+            ".context-cache/",
+            "context-cache.config",
+            "package-lock.json",
+            "yarn.lock",
+            "pnpm-lock.yaml",
+            "Cargo.lock",
+            "Gemfile.lock",
+        ]
+        result = []
+        for f in files:
+            path = f.get("rel_path", "")
+            skip = False
+            for pat in meta_patterns:
+                if pat in path:
+                    skip = True
+                    break
+            if not skip:
+                result.append(f)
+        return result
+
+    def _expand_with_relationships(
+        self,
+        selected: list[dict],
+        path_index: dict[str, dict],
+        all_files: list[dict],
+        budget: int,
+    ) -> list[dict]:
+        """Expand selection with related files from database relationships.
+
+        For each selected file, includes:
+        - Direct dependencies (files it imports)
+        - Reverse dependencies (files that import it)
+        - Related test files (test_*.py / *_test.py patterns)
+        - Files with matching relevance tags
+
+        Respects token budget: related files get added until budget is full.
+        """
+        selected_paths = {f["rel_path"] for f in selected}
+        related_candidates: dict[str, int] = {}  # path -> priority score
+
+        for f in selected:
+            rel_path = f.get("rel_path", "")
+
+            # 1. Parse stored relationships from DB
+            rels_str = f.get("relationships", "[]")
+            try:
+                rels = json.loads(rels_str)
+            except (json.JSONDecodeError, TypeError):
+                rels = []
+
+            for rel in rels:
+                target = rel.get("target", "")
+                rel_type = rel.get("type", "related")
+                if target and target not in selected_paths and target in path_index:
+                    priority = 90  # High priority for explicit relationships
+                    if rel_type in ("imports", "depends_on"):
+                        priority = 95
+                    elif rel_type in ("tested_by", "tests"):
+                        priority = 85
+                    current = related_candidates.get(target, 0)
+                    related_candidates[target] = max(current, priority)
+
+            # 2. Heuristic: test file pairing
+            # If we have src/foo.py, look for tests/test_foo.py or foo_test.py
+            file_name = Path(rel_path).stem
+            for candidate_path, candidate in path_index.items():
+                if candidate_path in selected_paths:
+                    continue
+                cand_stem = Path(candidate_path).stem
+                # Test file for this source
+                if file_name == cand_stem.replace("test_", "").replace("_test", ""):
+                    if "test" in candidate_path.lower():
+                        if candidate_path not in related_candidates:
+                            related_candidates[candidate_path] = 80
+                # Source file for this test
+                if cand_stem == file_name.replace("test_", "").replace("_test", ""):
+                    if (
+                        "test" in rel_path.lower()
+                        and "test" not in candidate_path.lower()
+                    ):
+                        if candidate_path not in related_candidates:
+                            related_candidates[candidate_path] = 80
+
+            # 3. Heuristic: matching relevance tags
+            my_tags_str = f.get("relevance_tags", "[]")
+            try:
+                my_tags = set(json.loads(my_tags_str))
+            except (json.JSONDecodeError, TypeError):
+                my_tags = set()
+
+            if my_tags:
+                for candidate_path, candidate in path_index.items():
+                    if (
+                        candidate_path in selected_paths
+                        or candidate_path in related_candidates
+                    ):
+                        continue
+                    cand_tags_str = candidate.get("relevance_tags", "[]")
+                    try:
+                        cand_tags = set(json.loads(cand_tags_str))
+                    except (json.JSONDecodeError, TypeError):
+                        cand_tags = set()
+                    overlap = my_tags & cand_tags
+                    if overlap and "cli" not in overlap:  # Skip generic tags
+                        score = 70 + min(len(overlap) * 5, 15)
+                        related_candidates[candidate_path] = max(
+                            related_candidates.get(candidate_path, 0), score
+                        )
+
+        if not related_candidates:
+            return selected
+
+        # Sort candidates by priority
+        sorted_candidates = sorted(related_candidates.items(), key=lambda x: -x[1])
+
+        # Add related files under budget
+        token_count = self._estimate_selected_tokens(selected)
+        added = []
+
+        for cand_path, _ in sorted_candidates:
+            if token_count >= budget * 0.95:
+                break
+            cand = path_index.get(cand_path)
+            if cand and cand_path not in selected_paths:
+                est = self._estimate_file_tokens(cand)
+                if token_count + est <= budget:
+                    added.append(cand)
+                    selected_paths.add(cand_path)
+                    token_count += est
+
+        return selected + added
+
+    def _estimate_selected_tokens(self, files: list[dict]) -> int:
+        """Estimate total tokens for a list of file records."""
+        return sum(self._estimate_file_tokens(f) for f in files)
+
+    def _read_snippet(self, abs_path: str, max_lines: int = 15) -> str:
+        """Read a small code snippet from a file (first N lines), redacted."""
+        try:
+            from itertools import islice
+
+            with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
+                lines = [line.rstrip() for line in islice(f, max_lines)]
+            raw = "\n".join(lines)
+            return self._redact_snippet(raw)
+        except Exception:
+            return ""
+
+    def _redact_snippet(self, text: str) -> str:
+        """Redact secrets from a source snippet before inclusion in packs."""
+        import re
+
+        patterns = [
+            # API keys (various prefixes)
+            (
+                r"(?i)((?:api|openai|anthropic|claude)[_-]?key|apikey)\s*[:=]\s*['\"]([^'\"]+)['\"]",
+                r"\1='[REDACTED]'",
+            ),
+            # Passwords
+            (r"(?i)password\s*[:=]\s*['\"]([^'\"]+)['\"]", r"password='[REDACTED]'"),
+            # Generic token
+            (r"(?i)\b(token)\s*[:=]\s*['\"]([^'\"]{4,})['\"]", r"\1='[REDACTED]'"),
+            # Generic secret
+            (r"(?i)\b(secret)\s*[:=]\s*['\"]([^'\"]{4,})['\"]", r"\1='[REDACTED]'"),
+            # client_secret
+            (
+                r"(?i)(client[_-]?secret)\s*[:=]\s*['\"]([^'\"]+)['\"]",
+                r"\1='[REDACTED]'",
+            ),
+            # Specific secrets/tokens
+            (
+                r"(?i)(secret[_-]?key|secretkey|access[_-]?token|accesstoken)\s*[:=]\s*['\"]([^'\"]+)['\"]",
+                r"\1='[REDACTED]'",
+            ),
+            # Private keys
+            (
+                r"(?i)(private[_-]?key|privatekey)\s*[:=]\s*['\"]([^'\"]+)['\"]",
+                r"\1='[REDACTED]'",
+            ),
+            # Database URLs and connection strings
+            (
+                r"(?i)(database[_-]?url|db[_-]?url|connection[_-]?string)\s*[:=]\s*['\"]([^'\"]+)['\"]",
+                r"\1='[REDACTED]'",
+            ),
+            # JWT secrets
+            (
+                r"(?i)(jwt[_-]?secret|jwtsecret)\s*[:=]\s*['\"]([^'\"]+)['\"]",
+                r"\1='[REDACTED]'",
+            ),
+            # AWS/GitHub/Stripe/PayPal/Google credentials
+            (
+                r"(?i)(aws[_-]?(?:secret|key)|github[_-]?token|gh[_-]?token|stripe[_-]?(?:secret|key)|paypal[_-]?(?:client[_-]?secret|secret)|AIza\w{30,})\s*[:=]\s*['\"]([^'\"]+)['\"]",
+                r"\1='[REDACTED]'",
+            ),
+            # Bearer tokens and Authorization headers
+            (
+                r"(?i)(?:bearer|auth(?:orization)?[_-]?token)\s*[:=]\s*['\"]([^'\"]{8,})['\"]",
+                r"bearer='[REDACTED]'",
+            ),
+            (
+                r"(?i)Authorization\s*=\s*['\"]\s*Bearer\s+\S+",
+                "Authorization = 'Bearer [REDACTED]'",
+            ),
+            (
+                r"(?i)['\"]\s*Authorization\s*['\"]\s*:\s*['\"]\s*Bearer\s+\S+",
+                "'Authorization': 'Bearer [REDACTED]'",
+            ),
+            # Standalone known key formats
+            (r"\b(sk-[A-Za-z0-9]{20,})", "[REDACTED]"),
+            (r"\b(xox[bpsa]-\d+-\d+-[A-Za-z0-9]+)", "[REDACTED]"),
+            (r"\b(ghp_[A-Za-z0-9]{30,})", "[REDACTED]"),
+            # Standalone connection strings
+            (r"(?i)postgres(?:ql)?://[^\s]+", "[REDACTED DATABASE URL]"),
+            (r"(?i)mysql://[^\s]+", "[REDACTED DATABASE URL]"),
+            (r"(?i)mongodb(?:\+srv)?://[^\s]+", "[REDACTED DATABASE URL]"),
+            # SSH private key blocks
+            (
+                r"-----BEGIN\s*(?:RSA|EC|DSA|OPENSSH)\s*PRIVATE\s*KEY-----.*?-----END\s*(?:RSA|EC|DSA|OPENSSH)\s*PRIVATE\s*KEY-----",
+                "[REDACTED PRIVATE KEY]",
+                re.DOTALL,
+            ),
+        ]
+        result = text
+        for pattern, replacement, *flags in patterns:
+            flag = flags[0] if flags else 0
+            result = re.sub(pattern, replacement, result, flags=flag)
+        return result
+
+    def _estimate_file_tokens(self, f: dict) -> int:
+        """Estimate tokens for a single file record."""
+        return self.estimator.estimate_cached_file(f)
+
+    def _compute_relevance_score(
+        self, f: dict, query: str = "", mode: str = "general"
+    ) -> float:
+        """Compute a composite relevance score for a file (0-100).
+
+        Factors:
+        - Query match in path/summary (0-40)
+        - Risk severity (0-20, doubled in security mode)
+        - Centrality: number of relationships (0-15)
+        - Recency: recently modified (0-15)
+        - Category priority: source > test > config > docs (0-10)
+        """
+        score = 0.0
+        path = f.get("rel_path", "").lower()
+
+        # Query relevance
+        if query:
+            q = query.lower()
+            if q in path:
+                score += 40
+            elif q in (f.get("short_summary", "") or "").lower():
+                score += 30
+            elif q in (f.get("detailed_summary", "") or "").lower():
+                score += 20
+            elif q in (f.get("symbols", "{}") or "").lower():
+                score += 15
+
+        # Risk score (doubled in security mode)
+        risk_mult = 2 if mode == "security" else 1
+        risk_str = f.get("risk_notes", "[]")
+        try:
+            risks = json.loads(risk_str)
+            if risks:
+                sev_weights = {"critical": 20, "high": 15, "medium": 8, "low": 3}
+                for r in risks:
+                    score += sev_weights.get(r.get("severity", ""), 0) * risk_mult
+                score = min(score, 100)
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+        # Centrality (relationship count)
+        rels_str = f.get("relationships", "[]")
+        try:
+            rels = json.loads(rels_str)
+            num_rels = len(rels) if isinstance(rels, list) else 0
+            score += min(num_rels * 3, 15)
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+        # Recency
+        modified = f.get("last_modified") or 0
+        if modified:
+            import time
+
+            age_hours = (time.time() - modified) / 3600
+            if age_hours < 1:
+                score += 15
+            elif age_hours < 24:
+                score += 10
+            elif age_hours < 168:  # 1 week
+                score += 5
+
+        # Category priority
+        cat_weights = {"source": 10, "test": 8, "config": 5, "docs": 3}
+        score += cat_weights.get(f.get("category", ""), 0)
+
+        return min(score, 100)
+
+    def _get_all_cached_files(self) -> list[dict[str, Any]]:
+        """Get all non-deleted cached files."""
+        conn = self.db.connect()
+        rows = conn.execute(
+            "SELECT * FROM files WHERE is_deleted = 0 ORDER BY category, rel_path"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def _prioritize_debug(self, files: list[dict]) -> list[dict]:
+        """Prioritize files for debugging: recently changed, source, tests."""
+
+        # Sort: recently changed first, then source > test > config > other
+        def sort_key(f):
+            cat_order = {"source": 0, "test": 1, "config": 2, "docs": 3}
+            cat_rank = cat_order.get(f.get("category", ""), 4)
+            # Recently changed = higher priority (negate for ascending sort)
+            modified = -(f.get("last_modified", 0) or 0)
+            return (cat_rank, modified)
+
+        return sorted(files, key=sort_key)
+
+    def _prioritize_tests_for_query(self, files: list[dict], query: str) -> list[dict]:
+        """Boost test files related to query terms."""
+        query_lower = query.lower()
+
+        def score(f):
+            s = 0
+            path_lower = f.get("rel_path", "").lower()
+            # Test files matching query get highest priority
+            if "test" in path_lower and any(
+                term in path_lower for term in query_lower.split()
+            ):
+                s -= 100
+            if "test" in path_lower:
+                s -= 50
+            if any(term in path_lower for term in query_lower.split()):
+                s -= 25
+            return s
+
+        return sorted(files, key=score)
+
+    def _prioritize_security(self, files: list[dict]) -> list[dict]:
+        """Prioritize security-relevant files."""
+        security_patterns = [
+            "auth",
+            "login",
+            "session",
+            "token",
+            "password",
+            "secret",
+            "security",
+            "crypto",
+            "ssl",
+            "tls",
+            "oauth",
+            "jwt",
+            "permission",
+            "role",
+            "admin",
+            "middleware",
+            "config",
+            ".env",
+            "setting",
+            "upload",
+            "download",
+            "file",
+            "api",
+            "route",
+            "endpoint",
+            "database",
+            "db",
+            "model",
+        ]
+
+        def sort_key(f):
+            path = f.get("rel_path", "").lower()
+            name = Path(path).name.lower()
+
+            score = 0
+            for pat in security_patterns:
+                if pat in name or pat in path:
+                    score -= 10
+
+            # Config files are high priority for security
+            if f.get("category") == "config":
+                score -= 5
+
+            # Source files with auth-related content
+            tags_str = f.get("relevance_tags", "[]")
+            try:
+                tags = json.loads(tags_str)
+            except (json.JSONDecodeError, TypeError):
+                tags = []
+            if "security" in tags or "authentication" in tags:
+                score -= 8
+
+            # Risk notes present = higher priority
+            risk = f.get("risk_notes", "[]")
+            if risk and risk != "[]":
+                score -= 15
+
+            return score
+
+        return sorted(files, key=sort_key)
+
+    def _prioritize_refactor(self, files: list[dict]) -> list[dict]:
+        """Prioritize files for refactoring: large, high-dependency, old."""
+
+        def sort_key(f):
+            score = 0
+            # Large files first
+            size = f.get("file_size", 0) or 0
+            if size > 50000:
+                score -= 15
+            elif size > 20000:
+                score -= 10
+            elif size > 10000:
+                score -= 5
+
+            # High-dependency files
+            imports_str = f.get("imports", "[]")
+            try:
+                imports = json.loads(imports_str)
+                num_imports = len(imports) if isinstance(imports, list) else 0
+            except (json.JSONDecodeError, TypeError):
+                num_imports = 0
+            if num_imports > 20:
+                score -= 8
+            elif num_imports > 10:
+                score -= 4
+
+            # Recently changed = more relevant for refactor
+            modified = -(f.get("last_modified", 0) or 0)
+            score += modified * 0.00000001  # Tiny weight
+
+            return score
+
+        return sorted(files, key=sort_key)
+
+    def _prioritize_docs(self, files: list[dict]) -> list[dict]:
+        """Prioritize documentation files."""
+
+        def sort_key(f):
+            path = f.get("rel_path", "").lower()
+            score = 0
+            # README first
+            if "readme" in path:
+                score -= 100
+            # MD files
+            if path.endswith(".md"):
+                score -= 50
+            # Docs category
+            if f.get("category") == "docs":
+                score -= 30
+            # CLI entrypoints
+            tags_str = f.get("relevance_tags", "[]")
+            try:
+                tags = json.loads(tags_str)
+            except (json.JSONDecodeError, TypeError):
+                tags = []
+            if "cli" in tags:
+                score -= 20
+            # Config examples
+            if "example" in path or "config" in path:
+                score -= 15
+            return score
+
+        return sorted(files, key=sort_key)
+
+    def _prioritize_tests(self, files: list[dict]) -> list[dict]:
+        """Prioritize test files and related implementation files."""
+
+        def sort_key(f):
+            path = f.get("rel_path", "").lower()
+            cat = f.get("category", "")
+            score = 0
+            if cat == "test" or "test" in path:
+                score -= 50
+            if cat == "source":
+                score -= 10
+            return score
+
+        return sorted(files, key=sort_key)
+
+    def _apply_budget(self, files: list[dict], budget: int) -> list[dict]:
+        """Select files that fit within the token budget."""
+        selected = []
+        token_count = 0
+
+        for f in files:
+            # Use the same counter as the final budget report. A different
+            # selection estimate can silently produce an over-budget pack.
+            est = self._estimate_file_tokens(f)
+
+            if token_count + est <= budget:
+                selected.append(f)
+                token_count += est
+            else:
+                # If budget is tight, at least include the path
+                compact = {
+                    "rel_path": f.get("rel_path"),
+                    "language": f.get("language"),
+                    "category": f.get("category"),
+                    "short_summary": f.get("short_summary", ""),
+                    "detailed_summary": "",
+                    "symbols": "{}",
+                    "imports": "[]",
+                    "risk_notes": "[]",
+                    "relevance_tags": f.get("relevance_tags", "[]"),
+                }
+                compact_est = self._estimate_file_tokens(compact)
+                if token_count + compact_est <= budget:
+                    selected.append(compact)
+                    token_count += compact_est
+                if token_count >= budget * 0.9:
+                    break
+
+        return selected
+
+    def _build_content(
+        self,
+        files: list[dict],
+        mode: str,
+        query: str,
+        budget: int,
+        output_format: str,
+        include_snippets: bool = False,
+        budget_report: dict | None = None,
+        excluded_count: int = 0,
+    ) -> str:
+        """Build the actual content of the context pack."""
+        if output_format == "json":
+            return self._build_json(
+                files, mode, query, budget, include_snippets, budget_report
+            )
+        elif output_format == "text":
+            return self._build_text(
+                files, mode, query, budget, include_snippets, budget_report
+            )
+        else:
+            return self._build_markdown(
+                files,
+                mode,
+                query,
+                budget,
+                include_snippets,
+                budget_report,
+                excluded_count,
+            )
+
+    def _build_markdown(
+        self,
+        files: list[dict],
+        mode: str,
+        query: str,
+        budget: int,
+        include_snippets: bool = False,
+        budget_report: dict | None = None,
+        excluded_count: int = 0,
+    ) -> str:
+        """Build a Markdown context pack."""
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        project_name = self.config.get("projectName", "Unnamed Project")
+
+        lines = [
+            f"# Context Pack: {mode}" + (f" — {query}" if query else ""),
+            "",
+            f"**Project:** {project_name}",
+            f"**Generated:** {now}",
+            f"**Mode:** {mode}",
+            f"**Token Budget:** {budget:,}",
+            f"**Files Included:** {len(files)}",
+            "**Content Validity:** VALID — every included file has a summary.",
+            f"**Cache Reuse:** {(budget_report or {}).get('cache_reuse_pct', self._calc_reuse_pct()):.1f}%",
+            "",
+            "---",
+            "",
+        ]
+
+        # Mode description
+        mode_descriptions = {
+            "debug": "Debug context — includes recently changed files, related tests, and dependencies.",
+            "security": "Security review context — includes auth, config, routes, and risk-flagged files.",
+            "refactor": "Refactoring context — includes large files, high-dependency modules, and recently changed code.",
+            "docs": "Documentation context — includes README, docs, CLI entrypoints, and config examples.",
+            "tests": "Testing context — includes test files and their related implementation files.",
+            "general": "General project context.",
+        }
+        desc = mode_descriptions.get(mode, mode_descriptions["general"])
+        lines.append(f"*{desc}*")
+        lines.append("")
+
+        if mode == "security":
+            if include_snippets:
+                lines.append(
+                    "> ⚠️ **Safety Note:** Detected secrets are redacted in risk findings. Source excerpts are redacted. Manual review still required."
+                )
+            else:
+                lines.append(
+                    "> ⚠️ **Safety Note:** Detected secrets are redacted in risk findings. Source file contents are not included — only summaries. Manual review still required."
+                )
+            lines.append("")
+
+        # File summaries
+        lines.append("## Included Files")
+        lines.append("")
+
+        for f in files:
+            path = f.get("rel_path", "unknown")
+            lang = f.get("language", "")
+            cat = f.get("category", "")
+            short = f.get("short_summary", "")
+            detailed = f.get("detailed_summary", "")
+
+            lines.append(f"### `{path}`")
+            lines.append(f"*{lang} | {cat}*")
+            lines.append("")
+
+            if short:
+                lines.append(f"**Summary:** {short}")
+                lines.append("")
+
+            if detailed:
+                # Include detailed summary but keep it concise
+                detail_lines = detailed.split("\n")
+                # Skip the header line if it's markdown
+                relevant = [
+                    line for line in detail_lines if not line.startswith("# ")
+                ][:10]
+                lines.extend(relevant)
+                lines.append("")
+
+            # Symbols
+            symbols_str = f.get("symbols", "{}")
+            try:
+                symbols = json.loads(symbols_str)
+            except (json.JSONDecodeError, TypeError):
+                symbols = {}
+
+            # Parsers and imported graph data can legitimately contain JSON
+            # nulls. Rendering must remain total instead of passing None to
+            # str.join() and breaking the entire focused-pack workflow.
+            funcs = [str(value) for value in symbols.get("functions", []) if value]
+            classes = [str(value) for value in symbols.get("classes", []) if value]
+            routes = [str(value) for value in symbols.get("routes", []) if value]
+            imports = [str(value) for value in symbols.get("imports", []) if value]
+
+            if funcs:
+                lines.append(f"**Functions:** {', '.join(funcs[:8])}")
+            if classes:
+                lines.append(f"**Classes:** {', '.join(classes[:5])}")
+            if routes:
+                lines.append(f"**Routes:** {', '.join(routes[:5])}")
+            if imports:
+                lines.append(f"**Key imports:** {', '.join(imports[:5])}")
+
+            # Risk notes
+            risk_str = f.get("risk_notes", "[]")
+            if risk_str and risk_str != "[]":
+                try:
+                    risks = json.loads(risk_str)
+                    if risks:
+                        lines.append("")
+                        lines.append("**⚠️ Potential Issues:**")
+                        for r in risks[:3]:
+                            sev = r.get("severity", "low").upper()
+                            name = r.get("name", "Unknown")
+                            lines.append(f"- [{sev}] {name}")
+                except (json.JSONDecodeError, TypeError):
+                    pass
+
+            # Include code snippets if requested (for risk/query files)
+            if include_snippets:
+                abs_path = self._source_path(f)
+                has_risk = risk_str and risk_str != "[]"
+                query_match = query and (
+                    query.lower() in path.lower()
+                    or query.lower() in (f.get("short_summary", "") or "").lower()
+                )
+                if abs_path and (has_risk or query_match):
+                    try:
+                        snippet = self._read_snippet(abs_path, 15)
+                        if snippet:
+                            lines.append("")
+                            lines.append("```")
+                            lines.append(snippet)
+                            lines.append("```")
+                    except Exception:
+                        pass
+
+            lines.append("")
+            lines.append("---")
+            lines.append("")
+
+        # Excluded files summary
+        if excluded_count > 0:
+            # Count actual meta files excluded
+            meta_patterns = [
+                "graph.json",
+                "context-cache.config",
+                ".context-cache/",
+                "package-lock.json",
+                "yarn.lock",
+                "pnpm-lock.yaml",
+                "Cargo.lock",
+                "Gemfile.lock",
+            ]
+            all_cached = self._get_all_cached_files()
+            included_paths = {f["rel_path"] for f in files}
+            meta_count = sum(
+                1
+                for f in all_cached
+                if f["rel_path"] not in included_paths
+                and any(pat in f["rel_path"] for pat in meta_patterns)
+            )
+            project_excluded = excluded_count - meta_count
+            lines.append("## Excluded Files")
+            lines.append("")
+            lines.append("| Type | Count |")
+            lines.append("|------|-------|")
+            if project_excluded > 0:
+                lines.append(f"| Project files (budget) | {project_excluded} |")
+            if meta_count > 0:
+                lines.append(f"| Meta/config (filtered) | {meta_count} |")
+            lines.append("")
+            lines.append(
+                "Run `context-cache pack` with a larger `--max-tokens` value to include more project files."
+            )
+            lines.append("")
+
+        # Budget report (use pre-computed, avoid duplication)
+        if budget_report is None:
+            budget_report = self.estimator.budget_report(files, excluded_count, budget)
+        lines.append("## Token Budget Report")
+        lines.append("")
+        lines.append("| Metric | Value |")
+        lines.append("|--------|-------|")
+        lines.append(
+            f"| Context pack size | {budget_report['estimated_tokens']:,} tokens |"
+        )
+        lines.append(
+            f"| Full source (all included files) | {budget_report.get('full_source_tokens', 0):,} tokens |"
+        )
+        lines.append(f"| Budget | {budget:,} tokens |")
+        lines.append(
+            f"| Within budget | {'✅ Yes' if budget_report['within_budget'] else '❌ No'} |"
+        )
+        lines.append(f"| Included files | {budget_report['included_files']} |")
+        lines.append(f"| Excluded files | {budget_report['excluded_files']} |")
+        lines.append(
+            f"| Estimated saving (pack vs full source) | {budget_report['estimated_saving_pct']}% |"
+        )
+        lines.append(
+            f"| Cache hit rate | {(budget_report.get('cache_reuse_pct') or 0):.1f}% |"
+        )
+        if budget_report.get("using_tiktoken"):
+            lines.append("| Token counting | exact (tiktoken) |")
+        else:
+            lines.append("| Token counting | estimated (char-based) |")
+        if budget_report.get("elapsed_sec"):
+            lines.append(f"| Build time | {budget_report['elapsed_sec']:.1f}s |")
+        lines.append("")
+        lines.append(
+            "*Savings calculated by comparing context pack summaries against actual source file sizes.*"
+        )
+        lines.append("")
+
+        # Warnings
+        lines.append("## Caveats")
+        lines.append("")
+        lines.append(
+            "- Token estimates use character-based approximation (tiktoken unavailable)."
+        )
+        lines.append("- Summaries are generated locally — not LLM-quality.")
+        lines.append(
+            "- Security scan flags potential issues only; false positives are possible."
+        )
+        lines.append("- Files excluded by budget may still be relevant to your task.")
+        lines.append("- Always review the actual source files for critical work.")
+        lines.append("")
+
+        # Recommended manual inspection
+        lines.append("## Recommended Manual Review")
+        lines.append("")
+        # Files with risk findings
+        risky_files = [
+            f for f in files if f.get("risk_notes") and f["risk_notes"] != "[]"
+        ]
+        if risky_files:
+            lines.append("**Files with risk flags (included in pack):**")
+            for f in risky_files[:5]:
+                lines.append(f"- `{f['rel_path']}` — potential security flags detected")
+            lines.append("")
+        # Recently changed project files excluded by budget (NOT meta)
+        meta_patterns = [
+            "graph.json",
+            "context-cache.config",
+            ".context-cache/",
+            "package-lock.json",
+            "yarn.lock",
+            "pnpm-lock.yaml",
+        ]
+        recent = self.db.get_recently_changed(limit=10)
+        included_paths = {f["rel_path"] for f in files}
+        excluded_project = []
+        excluded_meta = []
+        for r in recent:
+            if r["rel_path"] not in included_paths:
+                is_meta = any(pat in r["rel_path"] for pat in meta_patterns)
+                if is_meta:
+                    excluded_meta.append(r["rel_path"])
+                else:
+                    excluded_project.append(r["rel_path"])
+        if excluded_project:
+            lines.append("**Project files excluded by budget:**")
+            for p in excluded_project[:5]:
+                lines.append(f"- `{p}` — consider increasing `--max-tokens`")
+            lines.append("")
+        if excluded_meta:
+            lines.append("**Metadata/config filtered (not project code):**")
+            for p in excluded_meta[:3]:
+                lines.append(f"- `{p}`")
+            lines.append("")
+        if not risky_files and not excluded_project:
+            lines.append("- No specific recommendations beyond included files.")
+
+        return "\n".join(lines)
+
+    def _build_json(
+        self,
+        files: list[dict],
+        mode: str,
+        query: str,
+        budget: int,
+        include_snippets: bool = False,
+        budget_report: dict | None = None,
+    ) -> str:
+        """Build a JSON context pack."""
+        if budget_report is None:
+            budget_report = self.estimator.budget_report(
+                files, self.db.count_files() - len(files), budget
+            )
+        return json.dumps(
+            {
+                "mode": mode,
+                "query": query,
+                "project": self.config.get("projectName"),
+                "generated": datetime.now(timezone.utc).isoformat(),
+                "budget": budget_report,
+                "files": [
+                    {
+                        "path": f.get("rel_path"),
+                        "language": f.get("language"),
+                        "category": f.get("category"),
+                        "short_summary": f.get("short_summary"),
+                        "detailed_summary": f.get("detailed_summary"),
+                        "symbols": json.loads(f.get("symbols", "{}")),
+                        "risk_notes": json.loads(f.get("risk_notes", "[]")),
+                    }
+                    for f in files
+                ],
+            },
+            indent=2,
+        )
+
+    def _build_text(
+        self,
+        files: list[dict],
+        mode: str,
+        query: str,
+        budget: int,
+        include_snippets: bool = False,
+        budget_report: dict | None = None,
+    ) -> str:
+        """Build a plain text context pack."""
+        if budget_report is None:
+            budget_report = self.estimator.budget_report(
+                files, self.db.count_files() - len(files), budget
+            )
+        lines = [
+            f"Context Pack: {mode}" + (f" - {query}" if query else ""),
+            f"Project: {self.config.get('projectName')}",
+            f"Files: {len(files)} included, {self.db.count_files() - len(files)} excluded",
+            f"Tokens: {budget_report['estimated_tokens']:,} estimated",
+            "=" * 60,
+        ]
+        for f in files:
+            lines.append(f"\n--- {f.get('rel_path')} ---")
+            # SQLite NULL is a valid first-run state. Never pass it to join().
+            lines.append(f.get("short_summary") or "")
+        return "\n".join(lines)
+
+    def _calc_reuse_pct(self) -> float:
+        """Calculate approximate cache reuse percentage."""
+        total = self.db.count_files()
+        if total == 0:
+            return 0.0
+        # Rough estimate: files with summaries are "reused"
+        conn = self.db.connect()
+        row = conn.execute(
+            "SELECT COUNT(*) as cnt FROM files WHERE is_deleted = 0 AND short_summary IS NOT NULL AND short_summary != ''"
+        ).fetchone()
+        summarized = row["cnt"] if row else 0
+        return (summarized / total * 100) if total > 0 else 0.0
+
+    def _save_pack(self, name: str, content: str, fmt: str) -> Path:
+        """Save context pack to disk."""
+        packs_dir = self.config.packs_dir
+        packs_dir.mkdir(parents=True, exist_ok=True)
+
+        ext = {"markdown": ".md", "json": ".json", "text": ".txt"}.get(fmt, ".md")
+        path = packs_dir / f"{name}{ext}"
+
+        # Avoid overwriting; add timestamp if needed
+        if path.exists():
+            ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+            path = packs_dir / f"{name}-{ts}{ext}"
+
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+
+        return path
+
+    def generate_skill_output(self, result: dict) -> dict[str, Path]:
+        """Generate skill-ready output files for Hermes/Codex/Sabine.
+
+        Creates:
+        - LLM_CONTEXT.md: Full context pack (same as pack output)
+        - CHANGED_CONTEXT.md: Only changed/recent files
+        - READ_FIRST.md: Quick start guide for the LLM
+        """
+        skill_dir = self.config.cache_root / "skill-output"
+        skill_dir.mkdir(parents=True, exist_ok=True)
+
+        outputs = {}
+
+        # LLM_CONTEXT.md — the full pack
+        llm_path = skill_dir / "LLM_CONTEXT.md"
+        llm_path.write_text(result.get("content", ""), encoding="utf-8")
+        outputs["LLM_CONTEXT.md"] = llm_path
+
+        # CHANGED_CONTEXT.md — only recently changed files
+        recent = self.db.get_last_scan_changes()
+        changed_lines = [
+            "# Changed Files Context",
+            f"Generated: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}",
+            "",
+            "## Latest Scan Change Set",
+            "",
+            f"Total changes: {len(recent)} (not truncated)",
+            "",
+        ]
+        for f in recent:
+            changed_lines.append(f"### `{f.get('rel_path', '')}`")
+            changed_lines.append(
+                f"*{f.get('change_type', '')} | {f.get('language') or 'unknown'} | {f.get('category') or 'unknown'}*"
+            )
+            short = f.get("short_summary", "")
+            if short:
+                changed_lines.append(f"**Summary:** {short}")
+            risk = f.get("risk_notes", "[]")
+            if risk and risk != "[]":
+                try:
+                    import json
+
+                    findings = json.loads(risk)
+                    if findings:
+                        changed_lines.append("**⚠️ Risks:**")
+                        for r in findings[:3]:
+                            changed_lines.append(
+                                f"- [{r.get('severity', '?').upper()}] {r.get('name', '')}"
+                            )
+                except (json.JSONDecodeError, TypeError):
+                    pass
+            changed_lines.append("")
+
+        changed_path = skill_dir / "CHANGED_CONTEXT.md"
+        changed_path.write_text("\n".join(changed_lines), encoding="utf-8")
+        outputs["CHANGED_CONTEXT.md"] = changed_path
+
+        # READ_FIRST.md — quick start
+        read_first = [
+            "# READ FIRST — Context Cache",
+            "",
+            "This project uses Project Context Cache Manager to reduce LLM token usage.",
+            "",
+            "## How to use this context",
+            "",
+            "1. **LLM_CONTEXT.md** — Full context pack with summaries of relevant files",
+            "2. **CHANGED_CONTEXT.md** — Only recently changed files (smaller, focused)",
+            "3. **context-packs/** — Task-specific packs (security, debug, refactor, etc.)",
+            "4. **reports/** — Cache reports, token savings, security notes",
+            "",
+            "## Quick commands",
+            "",
+            "```bash",
+            "context-cache scan          # Update cache",
+            "context-cache pack --task security   # Security review",
+            'context-cache pack --task debug --query "login bug"  # Debug',
+            "context-cache pack --task refactor --max-tokens 8000  # Refactor",
+            "context-cache report --type all      # All reports",
+            "```",
+            "",
+            "## Token savings",
+            f"Pack: {result.get('budget_report', {}).get('estimated_tokens', 0):,} tokens",
+            f"Full source: {result.get('budget_report', {}).get('full_source_tokens', 0):,} tokens",
+            f"Saving: {result.get('budget_report', {}).get('estimated_saving_pct', 0)}%",
+            "",
+            "## Notes",
+            "- Summaries are structural/local, not LLM-quality",
+            "- Security scanner flags potential issues only — manual review required",
+            "- Always review actual source files for critical work",
+        ]
+        read_path = skill_dir / "READ_FIRST.md"
+        read_path.write_text("\n".join(read_first), encoding="utf-8")
+        outputs["READ_FIRST.md"] = read_path
+
+        return outputs

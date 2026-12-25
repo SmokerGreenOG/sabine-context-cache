@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "project-context-cache-manager"
+version = "1.1.1"
+description = "Local-first tool that reduces LLM token usage by intelligently caching project context"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.11"
+authors = [
+    {name = "SmokerGreenOG"}
+]
+keywords = ["llm", "token", "cache", "context", "developer-tools"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "Topic :: Software Development :: Quality Assurance",
+]
+
+dependencies = [
+    "pathspec>=0.12.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0",
+    "pytest-cov>=4.0",
+]
+rich = ["rich>=13.0"]
+tiktoken = ["tiktoken>=0.5.0"]
+networkx = ["networkx>=3.0"]
+full = [
+    "project-context-cache-manager[rich,tiktoken,networkx]",
+]
+
+[project.scripts]
+context-cache = "context_cache.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["context_cache*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
