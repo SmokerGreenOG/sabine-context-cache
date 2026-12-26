@@ -49,13 +49,14 @@ def generate_summaries(
             return _error_summary(path)
 
     max_lines = config.get("maxSummaryLines", 5)
-    short = _build_short_summary(path, content, language, ext, max_lines)
-    detailed = _build_detailed_summary(path, content, language, ext)
+    extracted = extract_symbols(path, language)
+    short = _build_short_summary(path, content, language, ext, max_lines, extracted)
+    detailed = _build_detailed_summary(path, content, language, ext, extracted)
 
     # Symbol extraction
     symbols = {}
     if config.get("detectRoutes", True) or config.get("detectTests", True):
-        symbols = extract_symbols(path, language)
+        symbols = extracted
 
     # Imports from symbols
     imports_list = symbols.get("imports", [])
@@ -91,7 +92,7 @@ def generate_summaries(
 
 
 def _build_short_summary(
-    path: Path, content: str, language: str, ext: str, max_lines: int
+    path: Path, content: str, language: str, ext: str, max_lines: int, symbols: dict
 ) -> str:
     """Build a 3-5 line summary of what the file does."""
     lines = content.split("\n")
@@ -109,7 +110,6 @@ def _build_short_summary(
         parts.append(f"Description: {doc[:120]}")
 
     # Add symbol counts
-    symbols = extract_symbols(path, language)
     funcs = len(symbols.get("functions", []))
     classes = len(symbols.get("classes", []))
     routes = len(symbols.get("routes", []))
@@ -132,13 +132,12 @@ def _build_short_summary(
 
 
 def _build_detailed_summary(
-    path: Path, content: str, language: str, ext: str
+    path: Path, content: str, language: str, ext: str, symbols: dict
 ) -> str:
     """Build a detailed practical explanation."""
     lines = content.split("\n")
     line_count = len(lines)
     doc = _extract_docstring(content, ext)
-    symbols = extract_symbols(path, language)
 
     parts = [
         f"# {path.name} — Detailed Summary",

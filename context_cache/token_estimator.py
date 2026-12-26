@@ -40,7 +40,7 @@ class TokenEstimator:
         if self._check_tiktoken():
             import tiktoken
             enc = tiktoken.get_encoding("cl100k_base")
-            return len(enc.encode(text))
+            return len(enc.encode_ordinary(text))
         return max(1, int(len(text) * self.token_per_char))
 
     def estimate_file_content(self, file_path: str) -> int:

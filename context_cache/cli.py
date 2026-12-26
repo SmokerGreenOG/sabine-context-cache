@@ -184,6 +184,10 @@ def cmd_init(project_root: Path, args) -> None:
             "*.png\n*.jpg\n*.jpeg\n*.gif\n*.mp4\n*.mp3\n"
             "*.db\n*.sqlite\npackage-lock.json\nyarn.lock\n"
             "site/\ncoverage/\nhtmlcov/\n"
+            "# Generated PIT output. GraphImporter reads graph.json separately.\n"
+            "/psi-out/.pit-cache/\n/psi-out/graph.json\n/psi-out/graph.html\n"
+            "/psi-out/GRAPH_REPORT.md\n/psi-out/INCREMENTAL_REPORT.md\n"
+            "/psi-out/LLM_CONTEXT.md\n"
         )
         print(f"Created: {ignore_path}")
 
@@ -341,43 +345,45 @@ def cmd_summarize(project_root: Path, args) -> None:
 
     print("Generating summaries...")
 
-    files = _get_all_cached_files(db)
-    total = len(files)
-    processed = 0
-    skipped = 0
+    records = db.connect().execute(
+        "SELECT rel_path, file_hash, short_summary FROM files WHERE is_deleted = 0"
+    ).fetchall()
+    processed = skipped = 0
+    pending = []
 
-    for f in files:
-        rel_path = f.get("rel_path", "")
-        if Path(rel_path).anchor or ".." in Path(rel_path).parts:
+    def flush():
+        # Keep file reads and summarization outside the SQLite write lock.
+        with db.transaction():
+            for path, digest, summary in pending:
+                current = db.get_file(path)
+                if current is None or current["file_hash"] != digest or current["is_deleted"]:
+                    raise RuntimeError(f"Cache changed while summarizing {path}")
+                db.update_file_summaries(path, summary)
+        pending.clear()
+
+    for record in records:
+        rel_path = record["rel_path"]
+        relative = Path(rel_path)
+        if relative.anchor or ".." in relative.parts:
             raise ValueError("Unsafe cached path")
-        abs_path = project_root / rel_path
-        if abs_path.is_symlink() or not abs_path.resolve().is_relative_to(project_root):
-            raise ValueError("Cached path points outside the project or through a symlink")
-
-
+        abs_path = project_root / relative
         if not abs_path.exists():
             db.mark_deleted(rel_path)
             skipped += 1
             continue
-
-        # Skip if unchanged and not forced
-        if not args.force and f.get("short_summary"):
+        if not args.force and record["short_summary"]:
             skipped += 1
             continue
-
-        try:
-            summaries = generate_summaries(abs_path, config)
-            db.update_file_summaries(rel_path, summaries)
-            processed += 1
-
-            if args.verbose:
-                print(f"  OK {rel_path}")
-        except Exception as e:
-            if args.verbose:
-                print(f"  ERROR {rel_path}: {e}")
-
-        if processed % 50 == 0 and not args.verbose:
-            print(f"  ... {processed}/{total}")
+        if abs_path.is_symlink() or not abs_path.resolve().is_relative_to(project_root):
+            raise ValueError("Cached path points outside the project or through a symlink")
+        pending.append((rel_path, record["file_hash"], generate_summaries(abs_path, config)))
+        processed += 1
+        if len(pending) >= 64:
+            flush()
+        if args.verbose:
+            print(f"  OK {rel_path}")
+    if pending:
+        flush()
 
     print(f"\nSummaries: {processed} generated, {skipped} skipped (unchanged)")
 
@@ -420,7 +426,7 @@ def cmd_pack(project_root: Path, args) -> None:
     print(f"  Files Skipped:         {skipped}")
     print(f"  Cache Hits:            {cache_hits:.0f}%")
     print(f"  Pack Tokens:           {br['estimated_tokens']:,}  ({token_method})")
-    print(f"  Full Source Tokens:    {br.get('full_source_tokens', 0):,}")
+    print(f"  Selected Source Tokens:    {br.get('full_source_tokens', 0):,}")
     if br['estimated_saving_pct'] > 0:
         saved = br.get('full_source_tokens', 0) - br['estimated_tokens']
         print(f"  Estimated Saved:       {saved:,} tokens")
@@ -438,7 +444,7 @@ def cmd_pack(project_root: Path, args) -> None:
     # Show included file list in verbose
     if args.verbose:
         print(f"\n{'='*50}")
-        print("  Included Files Breakdown")
+        print("  Selection estimates by file (before rendering)")
         print(f"{'='*50}")
         for item in br.get("file_breakdown", [])[:30]:
             print(f"  {item['path']} ({item['estimated_tokens']} tokens)")

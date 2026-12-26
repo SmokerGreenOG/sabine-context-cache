@@ -8,6 +8,8 @@ Supports debug, security, refactor, docs, tests, and query modes.
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -58,6 +60,8 @@ class PackBuilder:
         """
         t_start = time.monotonic()
         budget = max_tokens or self.config.get("defaultTokenBudget", 12000)
+        if budget < 1:
+            raise ValueError("Token budget must be positive")
         pack_name = f"{mode}-{query}" if query else mode
         pack_name = pack_name.replace(" ", "-").replace("/", "-")
 
@@ -82,33 +86,28 @@ class PackBuilder:
                 "Run context-cache summarize and retry. Missing: " + preview
             )
 
-        # Estimate tokens ONCE — honest full-source comparison
-        all_abs_paths = [
-            path for item in selected_files if (path := self._source_path(item))
-        ]
-        excluded_count = self.db.count_files() - len(selected_files)
-        budget_report = self.estimator.budget_report(
-            selected_files,
-            excluded_count=excluded_count,
-            budget=budget,
-            all_file_paths=all_abs_paths,
-        )
-
-        # Compute final metrics before rendering so on-disk content and returned data agree.
-        budget_report["cache_reuse_pct"] = self._calc_reuse_pct()
-        budget_report["elapsed_sec"] = round(time.monotonic() - t_start, 2)
-
-        # Build the pack content (pass budget_report to avoid recomputation)
-        content = self._build_content(
-            selected_files,
-            mode,
-            query,
-            budget,
-            output_format,
-            include_snippets,
-            budget_report,
-            excluded_count,
-        )
+        # Selection estimates include internal fields. Measure only the rendered output.
+        total = self.db.count_files()
+        reuse = self._calc_reuse_pct()
+        while True:
+            excluded = total - len(selected_files)
+            paths = [path for item in selected_files if (path := self._source_path(item))]
+            budget_report = self.estimator.budget_report(selected_files, excluded, budget, paths)
+            budget_report["cache_reuse_pct"] = reuse
+            content = self._build_content(
+                selected_files, mode, query, budget, output_format,
+                include_snippets, budget_report, excluded,
+            )
+            if output_format == "markdown" and self.estimator.count(content) > budget:
+                # Small budgets may fit the file summaries without the navigation sections.
+                content = self._compact_markdown(selected_files, mode, include_snippets, content)
+            content = self._measure_output(content, budget_report, output_format)
+            if budget_report["within_budget"]:
+                break
+            if not selected_files:
+                raise ValueError("Token budget too small for the output format")
+            keep = int(len(selected_files) * budget / budget_report["estimated_tokens"])
+            selected_files = selected_files[:max(0, min(len(selected_files) - 1, keep))]
 
         # Save to file
         output_path = self._save_pack(pack_name, content, output_format)
@@ -117,6 +116,7 @@ class PackBuilder:
         skill_outputs = self.generate_skill_output(
             {
                 "content": content,
+                "query": query,
                 "budget_report": budget_report,
             }
         )
@@ -147,6 +147,35 @@ class PackBuilder:
             "budget_report": budget_report,
             "elapsed_sec": elapsed,
         }
+
+    def _measure_output(self, content: str, report: dict, fmt: str) -> str:
+        """Account for JSON's embedded metrics as well as the rendered summaries."""
+        payload = json.loads(content) if fmt == "json" else None
+        for _ in range(8):
+            size = self.estimator.count(content)
+            source = report["full_source_tokens"]
+            report["estimated_tokens"] = size
+            report["within_budget"] = size <= report["budget"]
+            report["estimated_saving_pct"] = max(0, round(100 * (1 - size / source), 1)) if source else 0
+            if payload is None or payload["budget"] == report:
+                return content
+            payload["budget"] = report.copy()
+            content = json.dumps(payload, indent=2)
+        raise ValueError("Could not stabilize embedded token metrics")
+
+    @staticmethod
+    def _compact_markdown(files, mode, snippets, content):
+        if not files:
+            return "# Context Pack\nNo file summary fits this budget."
+        if snippets or mode == "security":
+            return content
+        lines = [f"# Context Pack: {mode}", "Compact summaries. Check the source and risk report."]
+        for file in files:
+            lines.append(f"### `{file['rel_path']}`")
+            lines.append(file.get("short_summary") or file["detailed_summary"])
+            if file.get("risk_notes") not in (None, "", "[]"):
+                lines.append("Risk flags present. Review before use.")
+        return "\n".join(lines)
 
     def _select_files(self, mode: str, query: str, budget: int) -> list[dict[str, Any]]:
         """Select files relevant to the given mode and query.
@@ -251,6 +280,9 @@ class PackBuilder:
         Respects token budget: related files get added until budget is full.
         """
         selected_paths = {f["rel_path"] for f in selected}
+        token_count = self._estimate_selected_tokens(selected)
+        if token_count >= budget * 0.95:
+            return selected
         related_candidates: dict[str, int] = {}  # path -> priority score
 
         for f in selected:
@@ -329,7 +361,6 @@ class PackBuilder:
         sorted_candidates = sorted(related_candidates.items(), key=lambda x: -x[1])
 
         # Add related files under budget
-        token_count = self._estimate_selected_tokens(selected)
         added = []
 
         for cand_path, _ in sorted_candidates:
@@ -703,8 +734,7 @@ class PackBuilder:
         token_count = 0
 
         for f in files:
-            # Use the same counter as the final budget report. A different
-            # selection estimate can silently produce an over-budget pack.
+            # Conservative first pass. The final rendered text is checked separately.
             est = self._estimate_file_tokens(f)
 
             if token_count + est <= budget:
@@ -786,7 +816,7 @@ class PackBuilder:
             f"**Token Budget:** {budget:,}",
             f"**Files Included:** {len(files)}",
             "**Content Validity:** VALID — every included file has a summary.",
-            f"**Cache Reuse:** {(budget_report or {}).get('cache_reuse_pct', self._calc_reuse_pct()):.1f}%",
+            f"**Cache Reuse:** {(budget_report or {}).get('cache_reuse_pct', 0):.1f}%",
             "",
             "---",
             "",
@@ -831,19 +861,23 @@ class PackBuilder:
             lines.append(f"*{lang} | {cat}*")
             lines.append("")
 
+            # Keep custom summaries intact. Remove only repeated generated fields.
+            repeated = {f"File: {Path(path).name}", f"Language: {lang}"}
             if short:
-                lines.append(f"**Summary:** {short}")
-                lines.append("")
-
+                summary = [line for line in short.splitlines() if line not in repeated]
+                if summary:
+                    lines.append("**Summary:** " + "\n".join(summary))
+            details = []
             if detailed:
-                # Include detailed summary but keep it concise
-                detail_lines = detailed.split("\n")
-                # Skip the header line if it's markdown
-                relevant = [
-                    line for line in detail_lines if not line.startswith("# ")
-                ][:10]
-                lines.extend(relevant)
-                lines.append("")
+                repeated = {f"**Path:** {Path(path).name}", f"**Language:** {lang}"}
+                for line in (short or "").splitlines():
+                    if line.startswith("Size: ") and line.endswith(" lines"):
+                        repeated.add(f"**Lines:** {line[6:-6]}")
+                    if line.startswith("Description: "):
+                        repeated.add(f"**Description:** {line[13:]}")
+                relevant = [line for line in detailed.splitlines() if not line.startswith("# ")][:10]
+                details = [line for line in relevant if line and line not in repeated and line != "## Structure"]
+                lines.extend(details)
 
             # Symbols
             symbols_str = f.get("symbols", "{}")
@@ -860,14 +894,11 @@ class PackBuilder:
             routes = [str(value) for value in symbols.get("routes", []) if value]
             imports = [str(value) for value in symbols.get("imports", []) if value]
 
-            if funcs:
-                lines.append(f"**Functions:** {', '.join(funcs[:8])}")
-            if classes:
-                lines.append(f"**Classes:** {', '.join(classes[:5])}")
-            if routes:
-                lines.append(f"**Routes:** {', '.join(routes[:5])}")
-            if imports:
-                lines.append(f"**Key imports:** {', '.join(imports[:5])}")
+            for label, values in (("Functions", funcs[:8]), ("Classes", classes[:5]),
+                                  ("Routes", routes[:5]), ("Key imports", imports[:5])):
+                entry = f"**{label}:** {', '.join(values)}"
+                if values and not any(line == entry or line.startswith(entry + ", ") for line in details):
+                    lines.append(entry)
 
             # Risk notes
             risk_str = f.get("risk_notes", "[]")
@@ -943,55 +974,7 @@ class PackBuilder:
             )
             lines.append("")
 
-        # Budget report (use pre-computed, avoid duplication)
-        if budget_report is None:
-            budget_report = self.estimator.budget_report(files, excluded_count, budget)
-        lines.append("## Token Budget Report")
-        lines.append("")
-        lines.append("| Metric | Value |")
-        lines.append("|--------|-------|")
-        lines.append(
-            f"| Context pack size | {budget_report['estimated_tokens']:,} tokens |"
-        )
-        lines.append(
-            f"| Full source (all included files) | {budget_report.get('full_source_tokens', 0):,} tokens |"
-        )
-        lines.append(f"| Budget | {budget:,} tokens |")
-        lines.append(
-            f"| Within budget | {'✅ Yes' if budget_report['within_budget'] else '❌ No'} |"
-        )
-        lines.append(f"| Included files | {budget_report['included_files']} |")
-        lines.append(f"| Excluded files | {budget_report['excluded_files']} |")
-        lines.append(
-            f"| Estimated saving (pack vs full source) | {budget_report['estimated_saving_pct']}% |"
-        )
-        lines.append(
-            f"| Cache hit rate | {(budget_report.get('cache_reuse_pct') or 0):.1f}% |"
-        )
-        if budget_report.get("using_tiktoken"):
-            lines.append("| Token counting | exact (tiktoken) |")
-        else:
-            lines.append("| Token counting | estimated (char-based) |")
-        if budget_report.get("elapsed_sec"):
-            lines.append(f"| Build time | {budget_report['elapsed_sec']:.1f}s |")
-        lines.append("")
-        lines.append(
-            "*Savings calculated by comparing context pack summaries against actual source file sizes.*"
-        )
-        lines.append("")
-
-        # Warnings
-        lines.append("## Caveats")
-        lines.append("")
-        lines.append(
-            "- Token estimates use character-based approximation (tiktoken unavailable)."
-        )
-        lines.append("- Summaries are generated locally — not LLM-quality.")
-        lines.append(
-            "- Security scan flags potential issues only; false positives are possible."
-        )
-        lines.append("- Files excluded by budget may still be relevant to your task.")
-        lines.append("- Always review the actual source files for critical work.")
+        lines.append("Review original sources and risk flags. Token counts are in READ_FIRST.md.")
         lines.append("")
 
         # Recommended manual inspection
@@ -1096,7 +1079,7 @@ class PackBuilder:
             f"Context Pack: {mode}" + (f" - {query}" if query else ""),
             f"Project: {self.config.get('projectName')}",
             f"Files: {len(files)} included, {self.db.count_files() - len(files)} excluded",
-            f"Tokens: {budget_report['estimated_tokens']:,} estimated",
+            "Token counts are in READ_FIRST.md.",
             "=" * 60,
         ]
         for f in files:
@@ -1106,17 +1089,11 @@ class PackBuilder:
         return "\n".join(lines)
 
     def _calc_reuse_pct(self) -> float:
-        """Calculate approximate cache reuse percentage."""
-        total = self.db.count_files()
-        if total == 0:
-            return 0.0
-        # Rough estimate: files with summaries are "reused"
-        conn = self.db.connect()
-        row = conn.execute(
-            "SELECT COUNT(*) as cnt FROM files WHERE is_deleted = 0 AND short_summary IS NOT NULL AND short_summary != ''"
+        """Use the last scan rather than counting files that now have summaries."""
+        row = self.db.connect().execute(
+            "SELECT cache_reuse_pct FROM scan_history ORDER BY id DESC LIMIT 1"
         ).fetchone()
-        summarized = row["cnt"] if row else 0
-        return (summarized / total * 100) if total > 0 else 0.0
+        return float(row[0] or 0) if row else 0.0
 
     def _save_pack(self, name: str, content: str, fmt: str) -> Path:
         """Save context pack to disk."""
@@ -1136,6 +1113,55 @@ class PackBuilder:
 
         return path
 
+    def _change_preview(self, full: str, changes: list[dict], query: str) -> str:
+        """Keep small reports intact and link to every entry in large change sets."""
+        limit = 2000
+        if len(full) <= 16000 and self.estimator.count(full) <= limit:
+            return full
+        query = query.casefold()
+
+        def priority(item):
+            path = item["rel_path"]
+            matches = bool(query and query in path.casefold())
+            risky = item.get("risk_notes") not in (None, "", "[]")
+            return (item["change_type"] != "deleted", not matches, not risky, path)
+
+        rows = []
+        for item in sorted(changes, key=priority):
+            risk = " [risk]" if item.get("risk_notes") not in (None, "", "[]") else ""
+            rows.append(f"- {item['change_type']}{risk} `{item['rel_path']}`")
+
+        def preview(n):
+            return "\n".join([
+                "# Changed Files Context",
+                f"Total changes: {len(rows)} (showing {n}, omitted {len(rows)-n})",
+                "See [complete changes](CHANGED_CONTEXT_FULL.md) for all paths, summaries and risk flags.",
+                "Priority goes to deletions, matching paths and flagged files.",
+                "", *rows[:n],
+            ])
+
+        low, high = 0, min(len(rows), limit)
+        while low < high:
+            mid = (low + high + 1) // 2
+            if self.estimator.count(preview(mid)) <= limit:
+                low = mid
+            else:
+                high = mid - 1
+        return preview(low)
+
+    @staticmethod
+    def _write_skill_file(path: Path, text: str) -> None:
+        """Replace a complete report without writing through an existing link."""
+        if path.is_symlink():
+            raise ValueError("Unsafe skill output path")
+        fd, tmp = tempfile.mkstemp(dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(text)
+            os.replace(tmp, path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+
     def generate_skill_output(self, result: dict) -> dict[str, Path]:
         """Generate skill-ready output files for Hermes/Codex/Sabine.
 
@@ -1145,13 +1171,15 @@ class PackBuilder:
         - READ_FIRST.md: Quick start guide for the LLM
         """
         skill_dir = self.config.cache_root / "skill-output"
+        if skill_dir.is_symlink() or skill_dir.resolve() != skill_dir:
+            raise ValueError("Unsafe skill output directory")
         skill_dir.mkdir(parents=True, exist_ok=True)
 
         outputs = {}
 
         # LLM_CONTEXT.md — the full pack
         llm_path = skill_dir / "LLM_CONTEXT.md"
-        llm_path.write_text(result.get("content", ""), encoding="utf-8")
+        self._write_skill_file(llm_path, result.get("content", ""))
         outputs["LLM_CONTEXT.md"] = llm_path
 
         # CHANGED_CONTEXT.md — only recently changed files
@@ -1165,7 +1193,10 @@ class PackBuilder:
             f"Total changes: {len(recent)} (not truncated)",
             "",
         ]
+        sections = []
+        header = changed_lines
         for f in recent:
+            changed_lines = []
             changed_lines.append(f"### `{f.get('rel_path', '')}`")
             changed_lines.append(
                 f"*{f.get('change_type', '')} | {f.get('language') or 'unknown'} | {f.get('category') or 'unknown'}*"
@@ -1188,9 +1219,15 @@ class PackBuilder:
                 except (json.JSONDecodeError, TypeError):
                     pass
             changed_lines.append("")
+            sections.append("\n".join(changed_lines))
 
+        full = "\n".join(header + sections)
+        full_path = skill_dir / "CHANGED_CONTEXT_FULL.md"
+        self._write_skill_file(full_path, full)
+        outputs[full_path.name] = full_path
+        preview = self._change_preview(full, recent, result.get("query", ""))
         changed_path = skill_dir / "CHANGED_CONTEXT.md"
-        changed_path.write_text("\n".join(changed_lines), encoding="utf-8")
+        self._write_skill_file(changed_path, preview)
         outputs["CHANGED_CONTEXT.md"] = changed_path
 
         # READ_FIRST.md — quick start
@@ -1202,7 +1239,7 @@ class PackBuilder:
             "## How to use this context",
             "",
             "1. **LLM_CONTEXT.md** — Full context pack with summaries of relevant files",
-            "2. **CHANGED_CONTEXT.md** — Only recently changed files (smaller, focused)",
+            "2. **CHANGED_CONTEXT.md** — Latest changes. Open CHANGED_CONTEXT_FULL.md for omitted entries.",
             "3. **context-packs/** — Task-specific packs (security, debug, refactor, etc.)",
             "4. **reports/** — Cache reports, token savings, security notes",
             "",
@@ -1217,8 +1254,9 @@ class PackBuilder:
             "```",
             "",
             "## Token savings",
+            "Counts use cl100k_base." if self.estimator.using_tiktoken else "Counts are character-based estimates.",
             f"Pack: {result.get('budget_report', {}).get('estimated_tokens', 0):,} tokens",
-            f"Full source: {result.get('budget_report', {}).get('full_source_tokens', 0):,} tokens",
+            f"Selected source: {result.get('budget_report', {}).get('full_source_tokens', 0):,} tokens",
             f"Saving: {result.get('budget_report', {}).get('estimated_saving_pct', 0)}%",
             "",
             "## Notes",
@@ -1227,7 +1265,7 @@ class PackBuilder:
             "- Always review actual source files for critical work",
         ]
         read_path = skill_dir / "READ_FIRST.md"
-        read_path.write_text("\n".join(read_first), encoding="utf-8")
+        self._write_skill_file(read_path, "\n".join(read_first))
         outputs["READ_FIRST.md"] = read_path
 
         return outputs

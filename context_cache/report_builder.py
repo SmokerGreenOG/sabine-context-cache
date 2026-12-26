@@ -195,7 +195,7 @@ class ReportBuilder:
             f"# Token Savings Report — {project_name}",
             f"**Generated:** {now}",
             "",
-            "## Honest Project Estimates",
+            "## Project estimates",
             "",
             "| Metric | Value |",
             "|--------|-------|",
@@ -203,16 +203,10 @@ class ReportBuilder:
             f"| Files measured from disk | {files_checked} |",
             f"| Files unavailable or excluded from measurement | {missing_sources} |",
             f"| Full source code (measured files only) | {full_source_tokens:,} tokens |",
-            f"| Cached summaries (all summarized files) | {cached_pack_tokens:,} tokens |",
+            f"| Internal cache fields (all files) | {cached_pack_tokens:,} tokens |",
         ]
 
-        if full_source_tokens > 0:
-            saving_pct = round((1 - cached_pack_tokens / full_source_tokens) * 100, 1)
-            saved = full_source_tokens - cached_pack_tokens
-            lines.append(f"| Estimated saving (cached summaries vs full source) | {max(0.0, saving_pct)}% |")
-            lines.append(f"| Estimated tokens saved | {max(0, saved):,} tokens |")
-
-        lines.append(f"| Cache hit rate | {cache_hit_pct:.1f}% |")
+        lines.append(f"| Files with summaries | {cache_hit_pct:.1f}% |")
         if using_tiktoken:
             lines.append("| Token counting | exact (tiktoken cl100k_base) |")
         else:
@@ -224,7 +218,7 @@ class ReportBuilder:
 
         # Savings by mode
         if packs:
-            lines.append("## Savings by Context Pack")
+            lines.append("## Recorded context pack sizes")
             lines.append("")
             lines.append("| Mode | Files | Tokens | Budget |")
             lines.append("|------|-------|--------|--------|")
@@ -239,8 +233,8 @@ class ReportBuilder:
         lines.append("## Caveats")
         lines.append("")
         lines.append("- Source totals are measured from readable project files; unavailable files are excluded and counted explicitly.")
-        lines.append("- Savings are task-dependent; focused queries save more tokens.")
-        lines.append("- Real savings compound with repeated use as cache reuse increases.")
+        lines.append("- Packs recorded before 1.1.2 used internal field estimates.")
+        lines.append("- Only newly built packs report the rendered token count. Billing is not measured.")
         lines.append("- Summary-only packs are much smaller than full source; use for orientation, not deep analysis.")
         lines.append("- Not a replacement for reading actual source files for critical work.")
 
