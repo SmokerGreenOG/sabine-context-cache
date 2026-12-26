@@ -69,14 +69,18 @@ class GraphImporter:
                             self._update_relationships(file_path, rels)
                             relationships_added += len(rels)
 
-        if isinstance(edges, list):
+        if isinstance(edges, list) and edges:
+            # Graphs can contain thousands of symbol IDs and external references.
+            # Only exact cached paths can be updated by _add_relationship.
+            paths = self.db.active_paths()
             for edge in edges:
                 if isinstance(edge, dict):
                     source = edge.get("source") or edge.get("from")
                     target = edge.get("target") or edge.get("to")
                     rel_type = edge.get("type") or edge.get("relationship") or "related"
                     if source and target:
-                        self._add_relationship(source, target, rel_type)
+                        if source in paths:
+                            self._add_relationship(source, target, rel_type)
                         relationships_added += 1
 
         return {

@@ -251,6 +251,10 @@ class CacheDB:
         ).fetchone()
         return row["file_hash"] if row else None
 
+    def active_paths(self) -> set[str]:
+        rows = self._get_connection().execute("SELECT rel_path FROM files WHERE is_deleted = 0")
+        return {row["rel_path"] for row in rows}
+
     def get_snapshot(self) -> dict[str, Optional[str]]:
         """Include metadata-only rows so missing hashes never imply deletion."""
         rows = self._get_connection().execute(

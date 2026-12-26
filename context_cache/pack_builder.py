@@ -793,6 +793,16 @@ class PackBuilder:
                 excluded_count,
             )
 
+    @staticmethod
+    def _plain_label(line: str) -> str:
+        """Drop generated emphasis markers without touching label values."""
+        if line.startswith("**"):
+            label, marker, value = line[2:].partition(":** ")
+            if marker and label in {"Functions", "Classes", "Methods", "Routes", "Constants",
+                                    "CLI Commands", "Key imports", "Description"}:
+                return f"{label}: {value}"
+        return line
+
     def _build_markdown(
         self,
         files: list[dict],
@@ -858,15 +868,16 @@ class PackBuilder:
             detailed = f.get("detailed_summary", "")
 
             lines.append(f"### `{path}`")
-            lines.append(f"*{lang} | {cat}*")
-            lines.append("")
+            lines.append(f"{lang} | {cat}")
 
             # Keep custom summaries intact. Remove only repeated generated fields.
             repeated = {f"File: {Path(path).name}", f"Language: {lang}"}
+            summary = []
             if short:
                 summary = [line for line in short.splitlines() if line not in repeated]
-                if summary:
-                    lines.append("**Summary:** " + "\n".join(summary))
+                if (summary and summary[0].startswith("Size: ") and summary[0].endswith(" lines")
+                        and summary[0][6:-6].isdigit()):
+                    lines[-1] += " | " + summary.pop(0)[6:]
             details = []
             if detailed:
                 repeated = {f"**Path:** {Path(path).name}", f"**Language:** {lang}"}
@@ -877,7 +888,16 @@ class PackBuilder:
                         repeated.add(f"**Description:** {line[13:]}")
                 relevant = [line for line in detailed.splitlines() if not line.startswith("# ")][:10]
                 details = [line for line in relevant if line and line not in repeated and line != "## Structure"]
-                lines.extend(details)
+            # A generated short description can be a prefix of the longer
+            # one. Keep the complete value only when it is actually displayed.
+            descriptions = [line[17:] for line in details if line.startswith("**Description:** ")]
+            for line in summary:
+                if line.startswith("Description: ") and any(
+                    len(value) > 120 and value[:120] == line[13:] for value in descriptions
+                ):
+                    continue
+                lines.append(line)
+            lines.extend(self._plain_label(line) for line in details)
 
             # Symbols
             symbols_str = f.get("symbols", "{}")
@@ -898,7 +918,7 @@ class PackBuilder:
                                   ("Routes", routes[:5]), ("Key imports", imports[:5])):
                 entry = f"**{label}:** {', '.join(values)}"
                 if values and not any(line == entry or line.startswith(entry + ", ") for line in details):
-                    lines.append(entry)
+                    lines.append(self._plain_label(entry))
 
             # Risk notes
             risk_str = f.get("risk_notes", "[]")
@@ -907,7 +927,7 @@ class PackBuilder:
                     risks = json.loads(risk_str)
                     if risks:
                         lines.append("")
-                        lines.append("**⚠️ Potential Issues:**")
+                        lines.append("Potential Issues:")
                         for r in risks[:3]:
                             sev = r.get("severity", "low").upper()
                             name = r.get("name", "Unknown")
@@ -934,8 +954,6 @@ class PackBuilder:
                     except Exception:
                         pass
 
-            lines.append("")
-            lines.append("---")
             lines.append("")
 
         # Excluded files summary
@@ -987,7 +1005,7 @@ class PackBuilder:
         if risky_files:
             lines.append("**Files with risk flags (included in pack):**")
             for f in risky_files[:5]:
-                lines.append(f"- `{f['rel_path']}` — potential security flags detected")
+                lines.append(f"- `{f['rel_path']}`")
             lines.append("")
         # Recently changed project files excluded by budget (NOT meta)
         meta_patterns = [
@@ -1012,7 +1030,7 @@ class PackBuilder:
         if excluded_project:
             lines.append("**Project files excluded by budget:**")
             for p in excluded_project[:5]:
-                lines.append(f"- `{p}` — consider increasing `--max-tokens`")
+                lines.append(f"- `{p}`")
             lines.append("")
         if excluded_meta:
             lines.append("**Metadata/config filtered (not project code):**")

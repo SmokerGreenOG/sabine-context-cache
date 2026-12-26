@@ -150,8 +150,7 @@ class Scanner:
                     continue
 
                 try:
-                    if Path(abs_path).is_symlink():
-                        raise OSError("symbolic links are not accepted")
+                    # _read_stable_file checks lstat before opening and after reading.
                     stat, binary, digest = _read_stable_file(abs_path, root)
                 except (OSError, RuntimeError, ValueError) as exc:
                     result.errors.append(f"Rejected unstable path {rel_path}: {exc}")
