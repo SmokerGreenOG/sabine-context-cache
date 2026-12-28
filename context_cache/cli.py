@@ -93,6 +93,13 @@ def main(argv: list[str] | None = None) -> int:
     pack_parser.add_argument("--include-snippets", action="store_true",
                             help="Include redacted code excerpts for risk/query files (Markdown only)")
 
+    pack_parser.add_argument("--compact", action="store_true", help="Condense repeated Markdown fields")
+    pack_parser.add_argument("--stable-selection", action="store_true", help="Ignore new PIT links for ranking")
+    pack_parser.add_argument("--focus", default="", help="Prioritize a local file or symbol and its direct neighbors")
+    refresh = subparsers.add_parser("refresh", parents=[pack_parser], add_help=False,
+                                     help="Run PIT and cache in one local process")
+    refresh.add_argument("--extended", action="store_true", help="Index additional source languages in PIT")
+
     # report
     report_parser = subparsers.add_parser("report", parents=[parent], help="Generate reports")
     report_parser.add_argument("--type", "-t", default="cache",
@@ -111,6 +118,8 @@ def main(argv: list[str] | None = None) -> int:
     project_root = Path(args.project_root).resolve()
 
     try:
+        if args.command == "refresh":
+            return cmd_refresh(project_root, args)
         if args.command == "init":
             cmd_init(project_root, args)
         elif args.command == "scan":
@@ -166,6 +175,9 @@ def cmd_init(project_root: Path, args) -> None:
     # Save config if it doesn't exist
     config_path = project_root / "context-cache.config.json"
     if not config_path.exists():
+        if getattr(args, "extended", False):
+            from pit_toolkit.indexing.scanner import EXTENDED
+            config["includeExtensions"] = sorted(set(config["includeExtensions"]) | EXTENDED)
         save_config(config)
         print(f"Created: {config_path}")
 
@@ -296,6 +308,48 @@ def cmd_update(project_root: Path, args) -> None:
     print(f"Deleted: {comparison['deleted']}")
 
 
+def cmd_refresh(project_root: Path, args) -> int:
+    """One local process, with no persistent trust in timestamps or cached hashes."""
+    try:
+        from pit_toolkit.cli import index_project
+        from pit_toolkit.indexing.scanner import DEFAULT_MAX_FILES, DEFAULT_MAX_TOTAL_BYTES
+    except ImportError as exc:
+        raise RuntimeError("refresh requires project-intelligence-toolkit >= 1.3.0") from exc
+
+    times = {}
+    start = time.monotonic()
+    snapshot, graphs = {}, []
+    options = argparse.Namespace(path=project_root, out=project_root / "psi-out",
+                                 max_files=DEFAULT_MAX_FILES, max_bytes=DEFAULT_MAX_TOTAL_BYTES,
+                                 extended=args.extended)
+    index_project(options, snapshot=snapshot, on_graph=graphs.append)
+    times["index"] = time.monotonic() - start
+    tick = time.monotonic()
+    if not load_config(project_root).db_path.exists():
+        cmd_init(project_root, args)
+    config, db = _get_config_and_db(project_root)
+    try:
+        scanner = Scanner(config)
+        scan = scanner.scan(snapshot=snapshot)
+        comparison = _store_snapshot(db, scan)
+        stats = GraphImporter(config, db).import_pit(graphs.pop())
+        print(f"Shared hashes: {scanner.shared_hashes}/{scan.total_files}")
+        print(f"Graph links: +{stats['relationships_added']} -{stats['removed']} ={stats['unchanged']}")
+        print(f"Unchanged: {comparison['unchanged']}")
+    finally:
+        db.close()
+    times["cache"] = time.monotonic() - tick
+    args.force = False
+    args.graph_ready = True
+    for name, operation in (("summarize", cmd_summarize), ("verify", cmd_verify), ("pack", cmd_pack)):
+        tick = time.monotonic()
+        if operation(project_root, args):
+            return 1
+        times[name] = time.monotonic() - tick
+    print("Seconds:", " ".join(f"{key}={value:.5f}" for key, value in times.items()))
+    return 0
+
+
 def cmd_status(project_root: Path, args) -> None:
     """Show cache status."""
     config, db = _get_config_and_db(project_root)
@@ -346,7 +400,7 @@ def cmd_summarize(project_root: Path, args) -> None:
     print("Generating summaries...")
 
     records = db.connect().execute(
-        "SELECT rel_path, file_hash, short_summary FROM files WHERE is_deleted = 0"
+        "SELECT rel_path, file_hash, short_summary, detailed_summary FROM files WHERE is_deleted = 0"
     ).fetchall()
     processed = skipped = 0
     pending = []
@@ -371,7 +425,7 @@ def cmd_summarize(project_root: Path, args) -> None:
             db.mark_deleted(rel_path)
             skipped += 1
             continue
-        if not args.force and record["short_summary"]:
+        if not args.force and record["short_summary"] and record["detailed_summary"]:
             skipped += 1
             continue
         if abs_path.is_symlink() or not abs_path.resolve().is_relative_to(project_root):
@@ -403,8 +457,13 @@ def cmd_pack(project_root: Path, args) -> None:
         max_tokens=args.max_tokens,
         output_format=args.format,
         include_snippets=args.include_snippets,
+        compact=getattr(args, "compact", False),
+        stable_selection=getattr(args, "stable_selection", False),
+        focus=getattr(args, "focus", ""),
+        graph_ready=getattr(args, "graph_ready", False),
     )
 
+    print(f"Pack body reused: {builder.body_reused}")
     br = result["budget_report"]
     elapsed = result.get("elapsed_sec", 0)
     total_scanned = db.count_files()

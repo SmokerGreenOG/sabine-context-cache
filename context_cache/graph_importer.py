@@ -38,7 +38,7 @@ class GraphImporter:
         ]
 
         for candidate in candidates:
-            if candidate.is_file():
+            if candidate.is_file() and not candidate.is_symlink() and candidate.resolve() == candidate:
                 if candidate.suffix == ".json":
                     return self._import_json(candidate)
                 elif candidate.suffix == ".md":
@@ -54,6 +54,10 @@ class GraphImporter:
         except (json.JSONDecodeError, OSError):
             return {"error": f"Could not parse {path.name}"}
 
+        if not isinstance(data, dict):
+            return {"error": "Invalid graph"}
+        if data.get("schema") == "project-intelligence-toolkit/v1":
+            return self.import_pit(data)
         nodes = data.get("nodes", [])
         edges = data.get("edges", []) or data.get("relationships", [])
 
@@ -66,8 +70,7 @@ class GraphImporter:
                     if file_path:
                         rels = node.get("relationships") or node.get("dependencies") or []
                         if rels:
-                            self._update_relationships(file_path, rels)
-                            relationships_added += len(rels)
+                            relationships_added += self._update_relationships(file_path, rels)
 
         if isinstance(edges, list) and edges:
             # Graphs can contain thousands of symbol IDs and external references.
@@ -80,8 +83,7 @@ class GraphImporter:
                     rel_type = edge.get("type") or edge.get("relationship") or "related"
                     if source and target:
                         if source in paths:
-                            self._add_relationship(source, target, rel_type)
-                        relationships_added += 1
+                            relationships_added += self._add_relationship(source, target, rel_type)
 
         return {
             "source": path.name,
@@ -89,6 +91,47 @@ class GraphImporter:
             "edges": len(edges) if isinstance(edges, list) else 0,
             "relationships_added": relationships_added,
         }
+
+    def import_pit(self, graph: dict) -> dict:
+        """Synchronize local paths only. Preserve relationships managed by other sources."""
+        nodes, edges = graph.get("nodes"), graph.get("edges")
+        if not isinstance(nodes, list) or not isinstance(edges, list):
+            raise ValueError("Invalid PIT graph")
+        files = {}
+        for node in nodes:
+            if node.get("kind") == "file":
+                path = node["source_file"]
+                if node["id"] != "file:" + path:
+                    raise ValueError("Invalid PIT file identity")
+                files[node["id"]] = (path, node.get("sha256"))
+        added = removed = unchanged = 0
+        with self.db.transaction():
+            rows = {r["rel_path"]: r for r in self.db.connect().execute(
+                "SELECT rel_path, file_hash, relationships FROM files WHERE is_deleted=0")}
+            active = {key: p for key, (p, digest) in files.items()
+                      if p in rows and (not digest or rows[p]["file_hash"] == digest)}
+            links = {}
+            for edge in edges:
+                source = active.get(edge["source"])
+                target = active.get(edge["target"])
+                if not source or not target or source == target or edge["relation"] not in ("imports", "depends_on"):
+                    continue
+                links.setdefault(source, set()).add((target, edge["relation"]))
+                links.setdefault(target, set()).add((source, "used_by"))
+            for path, row in rows.items():
+                current = json.loads(row["relationships"] or "[]")
+                manual = [r for r in current if r.get("origin") != "pit"]
+                old = {(r["target"], r["type"]) for r in current if r.get("origin") == "pit"}
+                new = links.get(path, set())
+                unchanged += len(old & new)
+                if old == new:
+                    continue
+                added += len(new - old)
+                removed += len(old - new)
+                manual.extend({"target": t, "type": k, "origin": "pit"} for t, k in sorted(new))
+                self.db.update_file_relationships(path, json.dumps(manual))
+        return dict(source="graph.json", nodes=len(nodes), edges=len(edges),
+                    relationships_added=added, removed=removed, unchanged=unchanged)
 
     def _import_markdown(self, path: Path) -> dict[str, Any]:
         """Extract graph info from a Markdown report (best-effort)."""
@@ -119,7 +162,7 @@ class GraphImporter:
             "note": "Markdown import is best-effort. For full graph data, provide a graph.json file.",
         }
 
-    def _update_relationships(self, rel_path: str, relationships: list) -> None:
+    def _update_relationships(self, rel_path: str, relationships: list) -> int:
         """Update relationships for a cached file."""
         existing = self.db.get_file(rel_path)
         if existing:
@@ -129,16 +172,20 @@ class GraphImporter:
                 current = []
             # Merge
             existing_targets = {r.get("target", "") for r in current}
+            before = len(current)
             for rel in relationships:
                 target = rel.get("target") or rel.get("file") or ""
                 if target and target not in existing_targets:
+                    existing_targets.add(target)
                     current.append({
                         "target": target,
                         "type": rel.get("type", "related"),
                     })
             self.db.update_file_relationships(rel_path, json.dumps(current))
+            return len(current) - before
+        return 0
 
-    def _add_relationship(self, source: str, target: str, rel_type: str) -> None:
+    def _add_relationship(self, source: str, target: str, rel_type: str) -> int:
         """Add a single relationship between two files."""
         existing = self.db.get_file(source)
         if existing:
@@ -150,3 +197,5 @@ class GraphImporter:
             if target not in targets:
                 current.append({"target": target, "type": rel_type})
                 self.db.update_file_relationships(source, json.dumps(current))
+                return 1
+        return 0

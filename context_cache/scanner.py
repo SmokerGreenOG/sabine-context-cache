@@ -92,6 +92,17 @@ def _read_stable_file(path: str, project_root: Path) -> tuple[os.stat_result, bo
     finally:
         os.close(fd)
 
+def _matches_snapshot(path, root, previous):
+    # Only for a single in-process refresh. Verification independently rehashes every file.
+    current = os.lstat(path)
+    return (stat_module.S_ISREG(current.st_mode) and current.st_nlink == 1
+            and os.path.samestat(previous, current)
+            and previous.st_mtime_ns == current.st_mtime_ns
+            and previous.st_ctime_ns == current.st_ctime_ns
+            and previous.st_size == current.st_size
+            and Path(path).resolve(strict=True).is_relative_to(root))
+
+
 class Scanner:
     """Walks a project directory and collects file metadata."""
 
@@ -107,8 +118,9 @@ class Scanner:
             e.lower() for e in config.get("includeExtensions", [])
         )
 
-    def scan(self, hash_files: bool = True) -> ScanResult:
+    def scan(self, hash_files: bool = True, *, snapshot=None) -> ScanResult:
         """Perform a full project scan."""
+        self.shared_hashes = 0
         result = ScanResult(
             project_root=str(self.project_root),
             scan_time=time.time(),
@@ -151,7 +163,13 @@ class Scanner:
 
                 try:
                     # _read_stable_file checks lstat before opening and after reading.
-                    stat, binary, digest = _read_stable_file(abs_path, root)
+                    shared = snapshot.get(rel_path) if snapshot else None
+                    if shared and _matches_snapshot(abs_path, root, shared[0]):
+                        stat, sample_binary, digest = shared
+                        binary = sample_binary or Path(filename).suffix.lower() in BINARY_EXTENSIONS
+                        self.shared_hashes += 1
+                    else:
+                        stat, binary, digest = _read_stable_file(abs_path, root)
                 except (OSError, RuntimeError, ValueError) as exc:
                     result.errors.append(f"Rejected unstable path {rel_path}: {exc}")
                     result.skipped_files += 1

@@ -7,8 +7,11 @@ Supports debug, security, refactor, docs, tests, and query modes.
 
 from __future__ import annotations
 
+import hashlib
+import re
 import json
 import os
+from itertools import groupby
 import tempfile
 import time
 from datetime import datetime, timezone
@@ -24,6 +27,10 @@ class PackBuilder:
     """Builds context packs for LLM consumption."""
 
     def __init__(self, config: Config, db: CacheDB):
+        self.compact = self.body_reused = self.stable_selection = False
+        self.focus = ""
+        self.focus_lines = {}
+        self.focus_paths = set()
         self.config = config
         self.db = db
         self.estimator = TokenEstimator(config.get("tokenPerChar", 0.25))
@@ -45,6 +52,11 @@ class PackBuilder:
         max_tokens: int = 0,
         output_format: str = "markdown",
         include_snippets: bool = False,
+        *,
+        compact=False,
+        stable_selection=False,
+        focus="",
+        graph_ready=False,
     ) -> dict[str, Any]:
         """Build a context pack.
 
@@ -63,12 +75,20 @@ class PackBuilder:
         if budget < 1:
             raise ValueError("Token budget must be positive")
         pack_name = f"{mode}-{query}" if query else mode
-        pack_name = pack_name.replace(" ", "-").replace("/", "-")
+        pack_name = re.sub(r'[\\/:*?"<>|\x00-\x20]', "-", pack_name)
+        if len(pack_name) > 120:
+            pack_name = pack_name[:96] + "-" + hashlib.sha256(pack_name.encode()).hexdigest()[:16]
 
         # Auto-import graph data to ensure relationships are current
         from .graph_importer import GraphImporter
 
-        GraphImporter(self.config, self.db).try_import()
+        self.compact, self.stable_selection, self.focus = compact, stable_selection, focus
+        self.body_reused = False
+        self.focus_lines, self.focus_paths = {}, set()
+        if focus and stable_selection:
+            raise ValueError("Choose either --focus or --stable-selection")
+        if not graph_ready:
+            GraphImporter(self.config, self.db).try_import()
 
         # Select files based on mode
         selected_files = self._select_files(mode, query, budget)
@@ -98,7 +118,7 @@ class PackBuilder:
                 selected_files, mode, query, budget, output_format,
                 include_snippets, budget_report, excluded,
             )
-            if output_format == "markdown" and self.estimator.count(content) > budget:
+            if output_format == "markdown" and not self.focus and self.estimator.count(content) > budget:
                 # Small budgets may fit the file summaries without the navigation sections.
                 content = self._compact_markdown(selected_files, mode, include_snippets, content)
             content = self._measure_output(content, budget_report, output_format)
@@ -109,6 +129,8 @@ class PackBuilder:
             keep = int(len(selected_files) * budget / budget_report["estimated_tokens"])
             selected_files = selected_files[:max(0, min(len(selected_files) - 1, keep))]
 
+        if focus and not any(f["rel_path"] in self.focus_paths for f in selected_files):
+            raise ValueError("Budget too small for the requested focus")
         # Save to file
         output_path = self._save_pack(pack_name, content, output_format)
 
@@ -193,6 +215,11 @@ class PackBuilder:
         if mode not in ("docs", "general"):
             all_files = self._filter_meta_files(all_files)
 
+        if self.stable_selection:
+            for item in all_files:
+                rels = json.loads(item.get("relationships") or "[]")
+                item["relationships"] = json.dumps([r for r in rels if r.get("origin") != "pit"])
+
         # Build path index for fast lookup
         path_index = {f["rel_path"]: f for f in all_files}
 
@@ -225,6 +252,28 @@ class PackBuilder:
             key=lambda f: self._compute_relevance_score(f, query, mode),
             reverse=True,
         )
+
+        if self.focus:
+            # Keep exact file/symbol matches and their callers ahead of unrelated high scores.
+            seeds = {self.focus} & path_index.keys()
+            if not seeds:
+                graph = self.config.project_root / "psi-out" / "graph.json"
+                if graph.is_file() and not graph.is_symlink() and graph.resolve().is_relative_to(self.config.project_root):
+                    nodes = json.loads(graph.read_text("utf8"))["nodes"]
+                    hashes = {n["source_file"]: n.get("sha256") for n in nodes if n.get("kind") == "file"}
+                    for node in nodes:
+                        path = node.get("source_file")
+                        line = node.get("line")
+                        if (path in path_index and node.get("label") == self.focus
+                                and isinstance(line, int) and 0 < line < 2**31
+                                and hashes.get(path) == path_index[path]["file_hash"]):
+                            seeds.add(path)
+                            self.focus_lines.setdefault(path, []).append(line)
+            if not seeds:
+                raise ValueError("No matching indexed path or symbol")
+            self.focus_paths = seeds
+            neighbors = {r["target"] for p in seeds for r in json.loads(path_index[p]["relationships"] or "[]")}
+            all_files.sort(key=lambda f: 0 if f["rel_path"] in seeds else 1 if f["rel_path"] in neighbors else 2)
 
         # Apply token budget to get initial selection
         selected = self._apply_budget(all_files, budget)
@@ -284,6 +333,14 @@ class PackBuilder:
         if token_count >= budget * 0.95:
             return selected
         related_candidates: dict[str, int] = {}  # path -> priority score
+        # Decode and classify each candidate once rather than once per selected file.
+        stems = {p: Path(p).stem for p in path_index if p not in selected_paths}
+        tags = {}
+        for p in stems:
+            try:
+                tags[p] = set(json.loads(path_index[p].get("relevance_tags") or "[]"))
+            except (ValueError, TypeError):
+                tags[p] = set()
 
         for f in selected:
             rel_path = f.get("rel_path", "")
@@ -310,10 +367,7 @@ class PackBuilder:
             # 2. Heuristic: test file pairing
             # If we have src/foo.py, look for tests/test_foo.py or foo_test.py
             file_name = Path(rel_path).stem
-            for candidate_path, candidate in path_index.items():
-                if candidate_path in selected_paths:
-                    continue
-                cand_stem = Path(candidate_path).stem
+            for candidate_path, cand_stem in stems.items():
                 # Test file for this source
                 if file_name == cand_stem.replace("test_", "").replace("_test", ""):
                     if "test" in candidate_path.lower():
@@ -336,17 +390,9 @@ class PackBuilder:
                 my_tags = set()
 
             if my_tags:
-                for candidate_path, candidate in path_index.items():
-                    if (
-                        candidate_path in selected_paths
-                        or candidate_path in related_candidates
-                    ):
+                for candidate_path, cand_tags in tags.items():
+                    if candidate_path in related_candidates:
                         continue
-                    cand_tags_str = candidate.get("relevance_tags", "[]")
-                    try:
-                        cand_tags = set(json.loads(cand_tags_str))
-                    except (json.JSONDecodeError, TypeError):
-                        cand_tags = set()
                     overlap = my_tags & cand_tags
                     if overlap and "cli" not in overlap:  # Skip generic tags
                         score = 70 + min(len(overlap) * 5, 15)
@@ -380,13 +426,13 @@ class PackBuilder:
         """Estimate total tokens for a list of file records."""
         return sum(self._estimate_file_tokens(f) for f in files)
 
-    def _read_snippet(self, abs_path: str, max_lines: int = 15) -> str:
-        """Read a small code snippet from a file (first N lines), redacted."""
+    def _read_snippet(self, abs_path: str, max_lines: int = 15, *, start=1) -> str:
+        """Read a small code snippet from a file at a given line, redacted."""
         try:
             from itertools import islice
 
             with open(abs_path, "r", encoding="utf-8", errors="replace") as f:
-                lines = [line.rstrip() for line in islice(f, max_lines)]
+                lines = [line.rstrip() for line in islice(f, start - 1, start - 1 + max_lines)]
             raw = "\n".join(lines)
             return self._redact_snippet(raw)
         except Exception:
@@ -803,6 +849,156 @@ class PackBuilder:
                 return f"{label}: {value}"
         return line
 
+    def _body(self, files, query, include_snippets):
+        """Cache only the summary section. Recompute navigation, totals and safety notices."""
+        if self.focus or include_snippets or not self.compact:
+            return self._render_body(files, query, include_snippets)
+        from . import __version__
+        keys = ("rel_path", "file_hash", "language", "category", "short_summary",
+                "detailed_summary", "symbols", "imports", "risk_notes")
+        values = [[f.get(k) for k in keys] for f in files]
+        key = hashlib.sha256(json.dumps([__version__, values]).encode()).hexdigest()
+        path = self.config.cache_root / ".pack-body.json"
+        if path.is_file() and not path.is_symlink() and path.stat().st_size <= 8_000_000:
+            try:
+                entry = json.loads(path.read_text("utf8"))
+                lines = entry["lines"]
+                if (entry["key"] == key and isinstance(lines, list)
+                        and all(isinstance(line, str) for line in lines)
+                        and entry["digest"] == hashlib.sha256(json.dumps(lines).encode()).hexdigest()):
+                    self.body_reused = True
+                    return lines
+            except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                pass
+        lines = self._render_body(files, query, False)
+        entry = dict(key=key, lines=lines, digest=hashlib.sha256(json.dumps(lines).encode()).hexdigest())
+        if not path.is_symlink():
+            self._write_skill_file(path, json.dumps(entry))
+        return lines
+
+    def _render_body(self, files, query, include_snippets):
+        lines = []
+        for f in files:
+            path = f.get("rel_path", "unknown")
+            lang = f.get("language", "")
+            cat = f.get("category", "")
+            short = f.get("short_summary", "")
+            detailed = f.get("detailed_summary", "")
+
+            lines.append(f"### `{path}`")
+            lines.append(f"{lang}|{cat}" if self.compact else f"{lang} | {cat}")
+
+            # Keep custom summaries intact. Remove only repeated generated fields.
+            repeated = {f"File: {Path(path).name}", f"Language: {lang}"}
+            summary = []
+            if short:
+                summary = [line for line in short.splitlines() if line not in repeated]
+                if (summary and summary[0].startswith("Size: ") and summary[0].endswith(" lines")
+                        and summary[0][6:-6].isdigit()):
+                    lines[-1] += ("|" if self.compact else " | ") + summary.pop(0)[6:]
+            if path in self.focus_paths:
+                if path in self.focus_lines:
+                    numbers = ", ".join(map(str, self.focus_lines[path]))
+                    lines.append(f"Focus: {self.focus} (lines {numbers})")
+                else:
+                    lines.append("Focus file")
+            elif self.focus:
+                for link in json.loads(f.get("relationships") or "[]"):
+                    if link.get("target") in self.focus_paths:
+                        lines.append(f"{link['type']}: {link['target']}")
+
+            details = []
+            if detailed:
+                repeated = {f"**Path:** {Path(path).name}", f"**Language:** {lang}"}
+                for line in (short or "").splitlines():
+                    if line.startswith("Size: ") and line.endswith(" lines"):
+                        repeated.add(f"**Lines:** {line[6:-6]}")
+                    if line.startswith("Description: "):
+                        repeated.add(f"**Description:** {line[13:]}")
+                relevant = [line for line in detailed.splitlines() if not line.startswith("# ")][:10]
+                details = [line for line in relevant if line and line not in repeated and line != "## Structure"]
+            # A generated short description can be a prefix of the longer
+            # one. Keep the complete value only when it is actually displayed.
+            descriptions = [line[17:] for line in details if line.startswith("**Description:** ")]
+            for line in summary:
+                if line.startswith("Description: ") and any(
+                    len(value) > 120 and value[:120] == line[13:] for value in descriptions
+                ):
+                    continue
+                if self.compact and line.startswith("Contains: "):
+                    line = re.sub(r"(\d+) (function|method|import|route|constant|class)\((?:e?s)\)",
+                                  lambda m: m[1] + " " + m[2] + ("" if m[1] == "1" else
+                                      "es" if m[2] == "class" else "s"), line)
+                lines.append(line)
+            lines.extend(self._plain_label(line) for line in details)
+
+            # Symbols
+            symbols_str = f.get("symbols", "{}")
+            try:
+                symbols = json.loads(symbols_str)
+            except (json.JSONDecodeError, TypeError):
+                symbols = {}
+
+            # Parsers and imported graph data can legitimately contain JSON
+            # nulls. Rendering must remain total instead of passing None to
+            # str.join() and breaking the entire focused-pack workflow.
+            funcs = [str(value) for value in symbols.get("functions", []) if value]
+            classes = [str(value) for value in symbols.get("classes", []) if value]
+            routes = [str(value) for value in symbols.get("routes", []) if value]
+            imports = [str(value) for value in symbols.get("imports", []) if value]
+
+            for label, values in (("Functions", funcs[:8]), ("Classes", classes[:5]),
+                                  ("Routes", routes[:5]), ("Key imports", imports[:5])):
+                entry = f"**{label}:** {', '.join(values)}"
+                if values and not any(line == entry or line.startswith(entry + ", ") for line in details):
+                    lines.append(self._plain_label(entry))
+
+            # Risk notes
+            risk_str = f.get("risk_notes", "[]")
+            if risk_str and risk_str != "[]":
+                try:
+                    risks = json.loads(risk_str)
+                    if risks:
+                        lines.append("")
+                        lines.append("Potential Issues:")
+                        findings = []
+                        for r in risks[:3]:
+                            sev = r.get("severity", "low").upper()
+                            name = r.get("name", "Unknown")
+                            findings.append(f"- [{sev}] {name}")
+                        for finding, group in groupby(findings):
+                            copies = len(list(group))
+                            if self.compact and copies > 1:
+                                lines.append(f"{finding} (×{copies})")
+                            else:
+                                lines.extend([finding] * copies)
+                except (json.JSONDecodeError, TypeError):
+                    pass
+
+            # Include code snippets if requested (for risk/query files)
+            if include_snippets:
+                abs_path = self._source_path(f)
+                has_risk = risk_str and risk_str != "[]"
+                query_match = query and (
+                    query.lower() in path.lower()
+                    or query.lower() in (f.get("short_summary", "") or "").lower()
+                )
+                if abs_path and (has_risk or query_match or path in self.focus_paths):
+                    try:
+                        start = self.focus_lines.get(path, [1])[0]
+                        snippet = self._read_snippet(abs_path, 15, start=start)
+                        if snippet:
+                            lines.append("")
+                            lines.append("```")
+                            lines.append(snippet)
+                            lines.append("```")
+                    except Exception:
+                        pass
+
+            lines.append("")
+
+        return lines
+
     def _build_markdown(
         self,
         files: list[dict],
@@ -860,101 +1056,7 @@ class PackBuilder:
         lines.append("## Included Files")
         lines.append("")
 
-        for f in files:
-            path = f.get("rel_path", "unknown")
-            lang = f.get("language", "")
-            cat = f.get("category", "")
-            short = f.get("short_summary", "")
-            detailed = f.get("detailed_summary", "")
-
-            lines.append(f"### `{path}`")
-            lines.append(f"{lang} | {cat}")
-
-            # Keep custom summaries intact. Remove only repeated generated fields.
-            repeated = {f"File: {Path(path).name}", f"Language: {lang}"}
-            summary = []
-            if short:
-                summary = [line for line in short.splitlines() if line not in repeated]
-                if (summary and summary[0].startswith("Size: ") and summary[0].endswith(" lines")
-                        and summary[0][6:-6].isdigit()):
-                    lines[-1] += " | " + summary.pop(0)[6:]
-            details = []
-            if detailed:
-                repeated = {f"**Path:** {Path(path).name}", f"**Language:** {lang}"}
-                for line in (short or "").splitlines():
-                    if line.startswith("Size: ") and line.endswith(" lines"):
-                        repeated.add(f"**Lines:** {line[6:-6]}")
-                    if line.startswith("Description: "):
-                        repeated.add(f"**Description:** {line[13:]}")
-                relevant = [line for line in detailed.splitlines() if not line.startswith("# ")][:10]
-                details = [line for line in relevant if line and line not in repeated and line != "## Structure"]
-            # A generated short description can be a prefix of the longer
-            # one. Keep the complete value only when it is actually displayed.
-            descriptions = [line[17:] for line in details if line.startswith("**Description:** ")]
-            for line in summary:
-                if line.startswith("Description: ") and any(
-                    len(value) > 120 and value[:120] == line[13:] for value in descriptions
-                ):
-                    continue
-                lines.append(line)
-            lines.extend(self._plain_label(line) for line in details)
-
-            # Symbols
-            symbols_str = f.get("symbols", "{}")
-            try:
-                symbols = json.loads(symbols_str)
-            except (json.JSONDecodeError, TypeError):
-                symbols = {}
-
-            # Parsers and imported graph data can legitimately contain JSON
-            # nulls. Rendering must remain total instead of passing None to
-            # str.join() and breaking the entire focused-pack workflow.
-            funcs = [str(value) for value in symbols.get("functions", []) if value]
-            classes = [str(value) for value in symbols.get("classes", []) if value]
-            routes = [str(value) for value in symbols.get("routes", []) if value]
-            imports = [str(value) for value in symbols.get("imports", []) if value]
-
-            for label, values in (("Functions", funcs[:8]), ("Classes", classes[:5]),
-                                  ("Routes", routes[:5]), ("Key imports", imports[:5])):
-                entry = f"**{label}:** {', '.join(values)}"
-                if values and not any(line == entry or line.startswith(entry + ", ") for line in details):
-                    lines.append(self._plain_label(entry))
-
-            # Risk notes
-            risk_str = f.get("risk_notes", "[]")
-            if risk_str and risk_str != "[]":
-                try:
-                    risks = json.loads(risk_str)
-                    if risks:
-                        lines.append("")
-                        lines.append("Potential Issues:")
-                        for r in risks[:3]:
-                            sev = r.get("severity", "low").upper()
-                            name = r.get("name", "Unknown")
-                            lines.append(f"- [{sev}] {name}")
-                except (json.JSONDecodeError, TypeError):
-                    pass
-
-            # Include code snippets if requested (for risk/query files)
-            if include_snippets:
-                abs_path = self._source_path(f)
-                has_risk = risk_str and risk_str != "[]"
-                query_match = query and (
-                    query.lower() in path.lower()
-                    or query.lower() in (f.get("short_summary", "") or "").lower()
-                )
-                if abs_path and (has_risk or query_match):
-                    try:
-                        snippet = self._read_snippet(abs_path, 15)
-                        if snippet:
-                            lines.append("")
-                            lines.append("```")
-                            lines.append(snippet)
-                            lines.append("```")
-                    except Exception:
-                        pass
-
-            lines.append("")
+        lines.extend(self._body(files, query, include_snippets))
 
         # Excluded files summary
         if excluded_count > 0:
@@ -1121,13 +1223,16 @@ class PackBuilder:
         ext = {"markdown": ".md", "json": ".json", "text": ".txt"}.get(fmt, ".md")
         path = packs_dir / f"{name}{ext}"
 
-        # Avoid overwriting; add timestamp if needed
-        if path.exists():
-            ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-            path = packs_dir / f"{name}-{ts}{ext}"
-
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(content)
+        if packs_dir.resolve() != packs_dir or path.parent != packs_dir:
+            raise ValueError("Unsafe pack path")
+        try:
+            with open(path, "x", encoding="utf-8") as stream:
+                stream.write(content)
+        except FileExistsError:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf8", dir=packs_dir,
+                                             prefix=name + "-", suffix=ext, delete=False) as stream:
+                path = Path(stream.name)
+                stream.write(content)
 
         return path
 

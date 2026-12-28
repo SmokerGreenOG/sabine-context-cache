@@ -7,7 +7,7 @@ Create local SQLite snapshots, summaries and focused context packs for a project
 Download the wheel from [Releases](https://github.com/SmokerGreenOG/sabine-context-cache/releases) and install it in a virtual environment. From a source checkout, use `python -m pip install .` instead.
 
 ```sh
-python -m pip install project_context_cache_manager-1.1.3-py3-none-any.whl
+python -m pip install project_context_cache_manager-1.2.0-py3-none-any.whl
 context-cache init
 context-cache scan
 context-cache summarize
@@ -18,6 +18,23 @@ context-cache verify
 Run these commands from the project root. After edits, run `update` followed by `summarize`, `pack` and `verify`. Refresh the optional structure index first. Start reading at `.context-cache/skill-output/READ_FIRST.md`. Token counts are estimates unless a tokenizer is installed. They do not measure billed usage.
 
 Review ignore rules and project configuration before scanning. Keep `.context-cache/` private. Summaries and snippets may contain sensitive text. Verification checks cached paths and stored hashes. Run an update to discover new files.
+
+## Changes in 1.2.0
+
+With Project Intelligence Toolkit 1.3.0 installed in the same environment, run these from the project root.
+
+~~~sh
+context-cache refresh --compact --query client --max-tokens 12000
+context-cache refresh --extended --focus src/main.py --compact
+context-cache pack --focus handle_request --include-snippets --max-tokens 4000
+~~~
+
+* The optional refresh command runs indexing, initialization if needed, scanning, summary generation, independent hash verification and packing in one process. It passes matching digests in memory for this invocation only. File discovery and ignore rules remain separate. Existing standalone commands still work.
+* The extended flag expands the PIT language set. It also initializes additional cache extensions for new configurations. Existing includeExtensions settings are respected. Review these settings before expecting extra languages in a pre-existing cache.
+* Cached links distinguish local dependencies from reverse references. A refresh reconciles links from PIT and keeps links from other sources. Changes to file hashes invalidate stale matches.
+* Focus accepts an exact project path or symbol label. Markdown prioritizes matching files and neighbors. Snippets are opt-in, limited to 15 lines and redacted on a best-effort basis. Check the original file. Static neighbors are hints about file dependencies, not proof of function calls.
+* Compact Markdown groups consecutive identical warnings with a count. The local summary section can be reused when the complete displayed inputs match. Invalid cached sections are rebuilt. Live safety notices, change lists and totals are generated again. A failed verification stops refresh. Inspect errors before retrying and keep backups of the database.
+* For comparisons use --stable-selection to exclude PIT links from ranking. It cannot be combined with --focus. Reported command timings exclude process startup. For end-to-end comparisons measure the entire command externally.
 
 ## Changes in 1.1.3
 
