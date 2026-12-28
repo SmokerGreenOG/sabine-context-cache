@@ -7,7 +7,7 @@ Create local SQLite snapshots, summaries and focused context packs for a project
 Download the wheel from [Releases](https://github.com/SmokerGreenOG/sabine-context-cache/releases) and install it in a virtual environment. From a source checkout, use `python -m pip install .` instead.
 
 ```sh
-python -m pip install project_context_cache_manager-1.3.1-py3-none-any.whl
+python -m pip install project_context_cache_manager-1.3.2-py3-none-any.whl
 context-cache init
 context-cache scan
 context-cache summarize
@@ -78,6 +78,14 @@ from context_cache.compression import restore
 reports, snapshot = restore(message, previous=previous_snapshot,
                             expected_sha256=current_digest)
 ```
+
+Version 1.3.2 also reads and writes P2 packs. They shorten known
+Markdown layouts and label function, class and import counts with f, c and i.
+D3 identifies unchanged snapshots or replaces one 1-based line. Unchanged
+messages verify the prior SHA-256. A replacement verifies the SHA-256 of the
+concatenated hexadecimal digests of the prior and reconstructed snapshots.
+Upgrade the receiver before sending new formats. The current reader also
+accepts P1 and D2. Use original Markdown with older receivers.
 
 The first previous snapshot is None. A D2 message copies inclusive 1-based
 line ranges from the prior snapshot and inserts literal lines. Keep local

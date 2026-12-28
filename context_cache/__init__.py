@@ -7,5 +7,5 @@ Works together with project structure indexing to give the LLM exactly what it n
 without re-reading the full project every time.
 """
 
-__version__ = "1.3.1"
+__version__ = "1.3.2"
 __author__ = "SmokerGreenOG"

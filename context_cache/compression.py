@@ -10,6 +10,8 @@ from .token_estimator import TokenEstimator
 
 SEP = "\n@@\n"
 HEADER = "P1 read / overview / graph / changes / pack. @@ separates reports. ~ plus one letter expands literally."
+PACK_V2 = "P2 counts f=function c=class i=import"
+CONTEXT_V2 = HEADER.replace("P1", "P2") + " Counts f=function c=class i=import."
 SYMBOLS = string.ascii_letters
 MAX = 4_000_000
 
@@ -115,6 +117,73 @@ def abbreviate(raw, body, count):
     return "".join(glossary), body
 
 
+# P2 only shortens fixed report syntax. P1 remains readable across upgrades.
+_PACK = re.compile(
+    r"^# Context Pack: (general|debug)([^\n]*)\n\n\*\*Project:\*\* ([^\n]*)\n"
+    r"\*\*Generated:\*\* ([^\n]*)\n\*\*Mode:\*\* \1\n\*\*Token Budget:\*\* ([\d,]+)\n"
+    r"\*\*Files Included:\*\* (\d+)\n\*\*Content Validity:\*\* VALID — every included file has a summary\.\n"
+    r"\*\*Cache Reuse:\*\* ([\d.]+%)\n\n---\n\n\*([^\n]*)\*\n\n## Included Files\n", re.M)
+_DESCRIPTIONS = {
+    "general": "General project context.",
+    "debug": "Debug context — includes recently changed files, related tests, and dependencies.",
+}
+_EXCLUSIONS = (
+    "## Excluded Files\n\n| Type | Count |\n|------|-------|\n"
+    "| Project files (selection or budget) | {} |\n\n"
+    "Use \x60--no-auto-select\x60 for broader coverage.\n\n"
+    "Review original sources and risk flags. Token counts are in READ_FIRST.md.\n\n"
+    "## Recommended Manual Review\n"
+)
+_FIELDS = (("Description: ", "Desc "), ("Key imports: ", "Imports "),
+           ("Functions: ", "Fn "), ("Classes: ", "Class "),
+           ("**Other project files:**", "Other files:"),
+           ("**Files with risk flags (included in pack):**", "Flagged in pack:"))
+
+
+def _short_pack(body):
+    def header(m):
+        mode, query, project, date, budget, files, reuse, desc = m.groups()
+        if desc != _DESCRIPTIONS[mode]:
+            return m[0]
+        return (f"Pack {mode}{query}\nProject {project}\nGenerated {date}\n"
+                f"Budget {budget}, {files} files summarized, reuse {reuse}\n")
+
+    body = _PACK.sub(header, body)
+    body = sub("^" + re.escape(_EXCLUSIONS).replace(r"\{\}", r"(\d+)"),
+               r"Excluded \1 (selection/budget). Broaden: --no-auto-select\n"
+               r"Review sources/risks. Tokens: READ_FIRST.md\n", body)
+    for long, short in _FIELDS:
+        body = sub("^" + re.escape(long), short, body)
+    body = sub(r"^Contains: ([^\n]+)$", lambda m: "Counts " + re.sub(
+        r"(\d+) (functions?|class(?:es)?|imports?)\b", lambda x: x[1] + x[2][0], m[1]), body)
+    return sub(r"^- \x60([^\n\x60]+)\x60$", r"• \1", body)
+
+
+def _long_pack(body):
+    def header(m):
+        mode, query, project, date, budget, files, reuse = m.groups()
+        return (f"# Context Pack: {mode}{query}\n\n**Project:** {project}\n**Generated:** {date}\n"
+                f"**Mode:** {mode}\n**Token Budget:** {budget}\n**Files Included:** {files}\n"
+                "**Content Validity:** VALID — every included file has a summary.\n"
+                f"**Cache Reuse:** {reuse}\n\n---\n\n*{_DESCRIPTIONS[mode]}*\n\n## Included Files\n")
+
+    body = sub(r"^Pack (general|debug)([^\n]*)\nProject ([^\n]*)\nGenerated ([^\n]*)\n"
+               r"Budget ([\d,]+), (\d+) files summarized, reuse ([\d.]+%)\n", header, body)
+    body = sub(r"^Excluded (\d+) \(selection/budget\)\. Broaden: --no-auto-select\n"
+               r"Review sources/risks\. Tokens: READ_FIRST\.md\n", lambda m: _EXCLUSIONS.format(m[1]), body)
+    for long, short in _FIELDS:
+        body = sub("^" + re.escape(short), long, body)
+
+    def expand(m):
+        word = {"f": "function", "c": "class", "i": "import"}[m[2]]
+        return m[1] + " " + word + ("" if m[1] == "1" else "es" if word == "class" else "s")
+
+    body = sub(r"^Counts ([^\n]+)$", lambda m: "Contains: " + re.sub(
+        r"(\d+)([fci])\b", expand, m[1]), body)
+    return sub(r"^• ([^\n\x60]+)$", "- \x60\\1\x60", body)
+
+
+
 def encode(raw, *, literal=False, estimator=None):
     count = (estimator or TokenEstimator()).count
     if len(raw) > MAX:
@@ -127,13 +196,22 @@ def encode(raw, *, literal=False, estimator=None):
     options = ["Raw\n" + raw, prefix + "\n\n" + body]
     if glossary:
         options.append(prefix + "\n" + glossary + "\n" + shortened)
-    result = min(options, key=count)
-    try:
-        if decode(result) != raw:
-            return options[0]
-    except (ValueError, KeyError):
-        return options[0]
-    return result
+    reports, sep, pack = body.rpartition(SEP)
+    if pack.startswith("# Context Pack:"):
+        shorter = _short_pack(pack)
+        if _long_pack(shorter) == pack:
+            title = CONTEXT_V2 if sep else PACK_V2
+            options.append(title + "\n\n" + reports + sep + shorter)
+            if glossary and sep:
+                before, divider, tail = shortened.rpartition(SEP)
+                options.append(title + "\n" + glossary + "\n" + before + divider + _short_pack(tail))
+    for result in sorted(options, key=count):
+        try:
+            if decode(result) == raw:
+                return result
+        except (ValueError, KeyError):
+            continue
+    raise ValueError("Cannot verify transfer")
 
 
 def decode(message):
@@ -143,7 +221,13 @@ def decode(message):
         return message[4:]
     head, sep, body = message.partition("\n\n")
     title, *entries = head.split("\n")
-    if not sep or title not in (HEADER, "P1 pack. ~ plus one letter expands literally.") or len(entries) > len(SYMBOLS):
+    if sep and title == PACK_V2 and not entries:
+        result = unstructure(_long_pack(body))
+        if len(result) > MAX:
+            raise ValueError("Expansion limit")
+        return result
+    valid_titles = (HEADER, CONTEXT_V2, "P1 pack. ~ plus one letter expands literally.")
+    if not sep or title not in valid_titles or len(entries) > len(SYMBOLS):
         raise ValueError("Invalid bundle")
     if entries and entries[0].startswith(">path|lines = File "):
         default = entries.pop(0).split(" = File ", 1)[1]
@@ -166,7 +250,13 @@ def decode(message):
             body = re.sub(r"~[a-zA-Z]", lambda m: table[m[0]], body)
         except KeyError as exc:
             raise ValueError("Undefined alias") from exc
-    return unstructure(body)
+    if title == CONTEXT_V2:
+        reports, sep, pack = body.rpartition(SEP)
+        body = reports + sep + _long_pack(pack)
+    result = unstructure(body)
+    if len(result) > MAX:
+        raise ValueError("Expansion limit")
+    return result
 
 
 def delta(previous, current):
@@ -174,6 +264,14 @@ def delta(previous, current):
     if max(len(previous), len(current)) > MAX or max(previous.count("\n"), current.count("\n")) > 2500:
         raise ValueError("Use a full bundle for large reports")
     a, b = previous.split("\n"), current.split("\n")
+    if a == b:
+        return "D3 unchanged " + digest(previous)
+    if len(a) == len(b):
+        changed = [i for i, (x, y) in enumerate(zip(a, b)) if x != y]
+        if len(changed) == 1:
+            i = changed[0]
+            check = digest(digest(previous) + digest(current))
+            return f"D3 replace line {i+1} {check}\n{b[i]}"
     patch = ["D2 prior SHA256 " + digest(previous), "Result SHA256 " + digest(current),
              "Copy original lines (1-based), or insert the next N lines."]
     for op, i, j, k, end in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
@@ -188,6 +286,20 @@ def delta(previous, current):
 def apply(previous, patch):
     if max(len(previous), len(patch)) > MAX or patch.count("\n") > 10000:
         raise ValueError("Patch too large")
+    if patch.startswith("D3 "):
+        if patch == "D3 unchanged " + digest(previous):
+            return previous
+        match = re.fullmatch(r"D3 replace line ([1-9]\d{0,3}) ([a-f0-9]{64})\n([^\n]*)", patch)
+        if previous.count("\n") > 2500:
+            raise ValueError("Too many lines")
+        lines = previous.split("\n")
+        if not match or int(match[1]) > len(lines):
+            raise ValueError("Invalid single-line patch or stale snapshot")
+        lines[int(match[1])-1] = match[3]
+        result = "\n".join(lines)
+        if len(result) > MAX or digest(digest(previous) + digest(result)) != match[2]:
+            raise ValueError("Snapshot mismatch")
+        return result
     first, target, instructions, *ops = patch.split("\n")
     if instructions != "Copy original lines (1-based), or insert the next N lines.":
         raise ValueError("Unknown instructions")
@@ -258,7 +370,7 @@ def transfer(documents, mode, *, previous=None, base_sha256=None, estimator=None
 def restore(message, *, previous=None, expected_sha256=None):
     """Return original LF-normalized reports and the exact snapshot for the next turn."""
     snapshot = message
-    if message.startswith("D2 "):
+    if message.startswith(("D2 ", "D3 ")):
         if not previous:
             raise ValueError("Missing previous snapshot. Request a full transfer.")
         snapshot = apply(previous, message)
