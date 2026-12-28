@@ -7,7 +7,7 @@ Create local SQLite snapshots, summaries and focused context packs for a project
 Download the wheel from [Releases](https://github.com/SmokerGreenOG/sabine-context-cache/releases) and install it in a virtual environment. From a source checkout, use `python -m pip install .` instead.
 
 ```sh
-python -m pip install project_context_cache_manager-1.2.0-py3-none-any.whl
+python -m pip install project_context_cache_manager-1.3.0-py3-none-any.whl
 context-cache init
 context-cache scan
 context-cache summarize
@@ -18,6 +18,51 @@ context-cache verify
 Run these commands from the project root. After edits, run `update` followed by `summarize`, `pack` and `verify`. Refresh the optional structure index first. Start reading at `.context-cache/skill-output/READ_FIRST.md`. Token counts are estimates unless a tokenizer is installed. They do not measure billed usage.
 
 Review ignore rules and project configuration before scanning. Keep `.context-cache/` private. Summaries and snippets may contain sensitive text. Verification checks cached paths and stored hashes. Run an update to discover new files.
+
+## Optional lossless transfers in 1.3.0
+
+Run `context-cache refresh --compact --compression auto` to produce a separate
+`.context-cache/skill-output/TRANSFER.txt`. Use this file in place of the reports
+only after a successful command. Ordinary runs leave prior transfers untouched.
+The existing `--compact` controls Markdown formatting. Transfer compression works
+on the resulting reports and leaves all normal files and selection rules intact.
+
+* `auto` selects safe for debug, security and focused symbol or path work.
+  Otherwise it sends compact until an acknowledged base allows a smaller delta.
+  Use `--base-sha256` only after receiving the previous snapshot in this context.
+  The CLI keeps transfers opt-in. Integrations can call `main(argv, auto_compress=True)`
+  for automatic Markdown transfers. Explicit mode flags take precedence.
+* `safe` shortens repeated layouts while keeping paths literal.
+* `compact` can additionally use an inline glossary. Expand each tilde plus
+  one letter once. A leading > row inherits the stated language and category.
+* `incremental` starts with a full compact snapshot. On later calls pass
+  `--compression incremental --base-sha256 DIGEST` only if the receiver retains
+  the exact previous snapshot identified by the printed SHA256. A missing,
+  different or uneconomical base triggers a full transfer. After a context reset,
+  omit the digest. A local file alone does not establish receiver state.
+
+The default scope for `refresh` is read-first, PIT overview, graph, changed
+context and pack, in that order. For `pack` it is the pack alone. Override with
+`--compression-scope pack` or `--compression-scope context`. Refresh PIT first
+when using existing reports. The pack budget does not cap all five reports.
+A small or ambiguous input can grow due to framing. Counts refer to transfer
+text only. They do not predict model caching, accuracy, quota or billing.
+
+For exact access, preserve the returned snapshot per project and scope.
+Read the message as UTF-8 with universal newlines. Use the digest from the
+current successful command. After any error request a fresh full transfer.
+
+```python
+from context_cache.compression import restore
+
+reports, snapshot = restore(message, previous=previous_snapshot,
+                            expected_sha256=current_digest)
+```
+
+The first previous snapshot is None. A D2 message copies inclusive 1-based
+line ranges from the prior snapshot and inserts literal lines. Keep local
+SNAPSHOT.txt private. Never send it alongside a delta. Digests refer to LF
+text, not Windows file bytes. For exact source edits verify against source.
 
 ## Changes in 1.2.0
 

@@ -34,7 +34,7 @@ from .summarizer import generate_summaries
 from .utils import format_size
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, auto_compress: bool = False) -> int:
     """Main CLI entry point. Returns 0 on success, 1 on error, 130 on interrupt."""
     parser = argparse.ArgumentParser(
         prog="context-cache",
@@ -96,6 +96,11 @@ def main(argv: list[str] | None = None) -> int:
     pack_parser.add_argument("--compact", action="store_true", help="Condense repeated Markdown fields")
     pack_parser.add_argument("--stable-selection", action="store_true", help="Ignore new PIT links for ranking")
     pack_parser.add_argument("--focus", default="", help="Prioritize a local file or symbol and its direct neighbors")
+    pack_parser.add_argument("--compression", choices=["auto", "safe", "compact", "incremental"],
+                             help="Write an additional verified Markdown transfer")
+    pack_parser.add_argument("--compression-scope", choices=["pack", "context"],
+                             help="Default: pack for pack, five reports for refresh")
+    pack_parser.add_argument("--base-sha256", help="Digest of the exact snapshot still available to the receiver")
     refresh = subparsers.add_parser("refresh", parents=[pack_parser], add_help=False,
                                      help="Run PIT and cache in one local process")
     refresh.add_argument("--extended", action="store_true", help="Index additional source languages in PIT")
@@ -115,6 +120,15 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
 
+    if args.command in ("pack", "refresh"):
+        if auto_compress and args.format == "markdown" and not args.compression:
+            args.compression = "auto"
+        if args.base_sha256 and args.compression not in ("auto", "incremental"):
+            parser.error("--base-sha256 requires --compression incremental or auto")
+        if args.compression_scope and not args.compression:
+            parser.error("--compression-scope requires --compression")
+        if args.compression and args.format != "markdown":
+            parser.error("--compression requires Markdown")
     project_root = Path(args.project_root).resolve()
 
     try:
@@ -463,6 +477,23 @@ def cmd_pack(project_root: Path, args) -> None:
         graph_ready=getattr(args, "graph_ready", False),
     )
 
+    if getattr(args, "compression", None):
+        from .compression import export
+        scope = args.compression_scope or ("context" if args.command == "refresh" else "pack")
+        mode, ack = args.compression, args.base_sha256
+        if mode == "auto":
+            if args.task in ("security", "debug") or args.focus:
+                mode, ack = "safe", None
+            else:
+                mode = "incremental" if ack else "compact"
+        item, path = export(builder, result, mode, scope, ack)
+        effective = "compact" if mode == "incremental" and not item["delta"] else mode
+        print(f"Transfer mode: {effective}")
+        print(f"Transfer: {path}")
+        print(f"Snapshot SHA256: {item['sha256']}")
+        print("Transfer type:", "delta" if item["delta"] else "full")
+        print(f"Transfer tokens ({scope}): {item['before']} -> {item['after']}",
+              "cl100k_base" if builder.estimator.using_tiktoken else "estimated")
     print(f"Pack body reused: {builder.body_reused}")
     br = result["budget_report"]
     elapsed = result.get("elapsed_sec", 0)
