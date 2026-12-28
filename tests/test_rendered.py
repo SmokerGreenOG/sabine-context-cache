@@ -130,3 +130,59 @@ def test_new_ignore_excludes_only_pit_outputs(tmp_path, monkeypatch):
     custom.write_text("custom/\n")
     assert main(["init"]) == 0
     assert custom.read_text() == "custom/\n"
+
+
+def test_multi_term_priority_and_related_test(builder):
+    files = [
+        {"rel_path": "other/server.py"},
+        {"rel_path": "lib/acme_invoice/server.py", "relationships": '[{"target":"common.py"}]'},
+        {"rel_path": "common.py"},
+        {"rel_path": "tests/test_server.py"},
+    ]
+    chosen = builder._query_context(files, "SERVER invoice")
+    assert [f["rel_path"] for f in chosen] == [
+        "lib/acme_invoice/server.py", "tests/test_server.py", "common.py"
+    ]
+    assert builder._query_context(files, r"lib\acme_invoice\server.py")[0] == files[1]
+    assert builder._query_context(files, "invo server") == []
+
+
+def test_auto_ties_and_broad_query(builder):
+    files = [{"rel_path": f"src/{i}/codec.py"} for i in range(10)]
+    assert builder._query_context(files[:2], "codec") == files[:2]
+    assert builder._query_context(files, "codec") == []
+    assert builder._query_context(files, "unknown") == []
+
+
+def test_auto_rendered_budget_and_reset(builder):
+    for query in ("app", "run", "app.py"):
+        result = builder.build(query=query, auto_select=True, compact=True)
+        assert builder.auto_targets == {"app.py"}
+        report = result["budget_report"]
+        assert builder.estimator.count(result["content"]) <= report["budget"] < 12000
+        assert "### \x60app.py\x60" in result["content"]
+    manual = builder.build(query="app", auto_select=True, max_tokens=1700)
+    assert manual["budget_report"]["budget"] == 1700
+    with pytest.raises(ValueError, match="too small"):
+        builder.build(query="app", auto_select=True, max_tokens=1)
+    for flags in (dict(mode="security"), dict(stable_selection=True), dict(focus="app.py"),
+                  dict(output_format="json"), dict(auto_select=False)):
+        builder.build(query="app", **{"auto_select": True, **flags})
+        assert not builder.auto_targets
+
+
+def test_launcher_defaults_and_opt_out(builder, capsys):
+    for extra, expected in (([], True), (["--no-auto-select"], False)):
+        assert main(["pack", "--query", "app", *extra], auto_compress=True) == 0
+        assert ("Automatic selection:" in capsys.readouterr().out) is expected
+
+
+def test_qualified_symbol_needs_matching_pit_hash(builder):
+    item = builder.db.get_file("app.py")
+    output = builder.config.project_root / "psi-out"
+    output.mkdir(exist_ok=True)
+    for sha, expected in (("stale", []), (item["file_hash"], [item])):
+        nodes = [{"kind": "file", "source_file": "app.py", "sha256": sha},
+                 {"kind": "symbol", "source_file": "app.py", "label": "Widget::draw", "line": 2}]
+        (output / "graph.json").write_text(json.dumps({"nodes": nodes}))
+        assert builder._query_context([item], "Widget::draw") == expected

@@ -28,6 +28,8 @@ class PackBuilder:
 
     def __init__(self, config: Config, db: CacheDB):
         self.compact = self.body_reused = self.stable_selection = False
+        self.auto_select = False
+        self.auto_targets = set()
         self.focus = ""
         self.focus_lines = {}
         self.focus_paths = set()
@@ -57,6 +59,7 @@ class PackBuilder:
         stable_selection=False,
         focus="",
         graph_ready=False,
+        auto_select=False,
     ) -> dict[str, Any]:
         """Build a context pack.
 
@@ -83,6 +86,9 @@ class PackBuilder:
         from .graph_importer import GraphImporter
 
         self.compact, self.stable_selection, self.focus = compact, stable_selection, focus
+        self.auto_targets = set()
+        self.auto_select = (auto_select and output_format == "markdown" and not stable_selection
+                            and mode in ("general", "debug") and not focus)
         self.body_reused = False
         self.focus_lines, self.focus_paths = {}, set()
         if focus and stable_selection:
@@ -109,6 +115,8 @@ class PackBuilder:
         # Selection estimates include internal fields. Measure only the rendered output.
         total = self.db.count_files()
         reuse = self._calc_reuse_pct()
+        # Tighten once after measuring complete Markdown, never above the configured ceiling.
+        size_automatically = bool(self.auto_targets and not max_tokens)
         while True:
             excluded = total - len(selected_files)
             paths = [path for item in selected_files if (path := self._source_path(item))]
@@ -123,12 +131,20 @@ class PackBuilder:
                 content = self._compact_markdown(selected_files, mode, include_snippets, content)
             content = self._measure_output(content, budget_report, output_format)
             if budget_report["within_budget"]:
+                if size_automatically:
+                    size_automatically = False
+                    needed = ((budget_report["estimated_tokens"] + 32 + 127) // 128) * 128
+                    if needed < budget:
+                        budget = needed
+                        continue
                 break
             if not selected_files:
                 raise ValueError("Token budget too small for the output format")
             keep = int(len(selected_files) * budget / budget_report["estimated_tokens"])
             selected_files = selected_files[:max(0, min(len(selected_files) - 1, keep))]
 
+        if self.auto_targets and not self.auto_targets.issubset(f["rel_path"] for f in selected_files):
+            raise ValueError("Budget too small for all direct matches. Refine the query or raise the limit.")
         if focus and not any(f["rel_path"] in self.focus_paths for f in selected_files):
             raise ValueError("Budget too small for the requested focus")
         # Save to file
@@ -257,23 +273,18 @@ class PackBuilder:
             # Keep exact file/symbol matches and their callers ahead of unrelated high scores.
             seeds = {self.focus} & path_index.keys()
             if not seeds:
-                graph = self.config.project_root / "psi-out" / "graph.json"
-                if graph.is_file() and not graph.is_symlink() and graph.resolve().is_relative_to(self.config.project_root):
-                    nodes = json.loads(graph.read_text("utf8"))["nodes"]
-                    hashes = {n["source_file"]: n.get("sha256") for n in nodes if n.get("kind") == "file"}
-                    for node in nodes:
-                        path = node.get("source_file")
-                        line = node.get("line")
-                        if (path in path_index and node.get("label") == self.focus
-                                and isinstance(line, int) and 0 < line < 2**31
-                                and hashes.get(path) == path_index[path]["file_hash"]):
-                            seeds.add(path)
-                            self.focus_lines.setdefault(path, []).append(line)
+                self.focus_lines = self._symbol_locations(self.focus, path_index)
+                seeds.update(self.focus_lines)
             if not seeds:
                 raise ValueError("No matching indexed path or symbol")
             self.focus_paths = seeds
             neighbors = {r["target"] for p in seeds for r in json.loads(path_index[p]["relationships"] or "[]")}
             all_files.sort(key=lambda f: 0 if f["rel_path"] in seeds else 1 if f["rel_path"] in neighbors else 2)
+
+        if self.auto_select and query.strip():
+            candidates = self._query_context(all_files, query)
+            if candidates:
+                return candidates
 
         # Apply token budget to get initial selection
         selected = self._apply_budget(all_files, budget)
@@ -284,6 +295,77 @@ class PackBuilder:
         )
 
         return selected
+
+    def _symbol_locations(self, label, path_index):
+        """Accept only PIT locations backed by the same file hash as the cache."""
+        locations = {}
+        graph = self.config.project_root / "psi-out" / "graph.json"
+        if graph.is_file() and not graph.is_symlink() and graph.resolve().is_relative_to(self.config.project_root):
+            nodes = json.loads(graph.read_text("utf8"))["nodes"]
+            hashes = {n["source_file"]: n.get("sha256") for n in nodes if n.get("kind") == "file"}
+            for node in nodes:
+                path = node.get("source_file")
+                line = node.get("line")
+                if (path in path_index and node.get("label") == label
+                        and isinstance(line, int) and 0 < line < 2**31
+                        and hashes.get(path) == path_index[path]["file_hash"]):
+                    locations.setdefault(path, []).append(line)
+        return locations
+
+    def _query_context(self, files, query):
+        """Use strong, unambiguous evidence before the generic risk/recency ranking."""
+        q = query.strip().replace("\\", "/").casefold()
+        terms = set(re.findall(r"[^\W_]+", q))
+        if not terms:
+            return []
+        best, matches = 0, []
+        for f in files:
+            path = f["rel_path"].casefold()
+            name = path.rsplit("/", 1)[-1]
+            stem = name.rsplit(".", 1)[0]
+            score = 0
+            if path == q or path.endswith("/" + q):
+                score = 5 if path == q else 4
+            elif stem == q:
+                score = 3
+            elif len(terms) > 1 and terms.intersection(re.findall(r"[^\W_]+", stem)):
+                if terms.issubset(re.findall(r"[^\W_]+", path)):
+                    score = 2
+            if not score and best < 3 and "/" not in q:
+                symbols = json.loads(f.get("symbols") or "{}")
+                if isinstance(symbols, dict) and any(
+                    isinstance(s, str) and s.casefold() == q
+                    for key in ("functions", "classes", "methods")
+                    for s in (symbols.get(key) or [])
+                ):
+                    score = 2
+            if score > best:
+                best, matches = score, []
+            if score and score == best:
+                matches.append(f)
+        # Some language parsers expose qualified symbols only in the PIT graph.
+        if not matches and re.fullmatch(r"[\w:.$~]+", query.strip()):
+            locations = self._symbol_locations(query.strip(), {f["rel_path"]: f for f in files})
+            matches = [f for f in files if f["rel_path"] in locations]
+        # A broad term should keep normal project coverage instead of guessing one file.
+        if not matches or len(matches) > 8:
+            return []
+        self.auto_targets = {f["rel_path"] for f in matches}
+        neighbors = {r["target"] for f in matches for r in json.loads(f.get("relationships") or "[]")}
+        stems = {Path(p).stem.casefold() for p in self.auto_targets}
+        tests, related = [], []
+        for f in files:
+            path = f["rel_path"]
+            if path in self.auto_targets:
+                continue
+            stem = Path(path).stem.casefold()
+            test_stem = stem.removeprefix("test_").removesuffix("_test").removesuffix(".test")
+            if test_stem != stem and test_stem in stems:
+                tests.append(f)
+            elif path in neighbors:
+                related.append(f)
+        # Keep the existing ranking within each tier. Avoid unbounded hub expansion.
+        return matches + (tests + related)[:16]
 
     def _filter_meta_files(self, files: list[dict]) -> list[dict]:
         """Remove meta/config files that shouldn't be in focused packs."""
@@ -1085,11 +1167,14 @@ class PackBuilder:
             lines.append("| Type | Count |")
             lines.append("|------|-------|")
             if project_excluded > 0:
-                lines.append(f"| Project files (budget) | {project_excluded} |")
+                reason = "selection or budget" if self.auto_targets else "budget"
+                lines.append(f"| Project files ({reason}) | {project_excluded} |")
             if meta_count > 0:
                 lines.append(f"| Meta/config (filtered) | {meta_count} |")
             lines.append("")
             lines.append(
+                "Use `--no-auto-select` for broader coverage."
+                if self.auto_targets else
                 "Run `context-cache pack` with a larger `--max-tokens` value to include more project files."
             )
             lines.append("")
@@ -1130,7 +1215,7 @@ class PackBuilder:
                 else:
                     excluded_project.append(r["rel_path"])
         if excluded_project:
-            lines.append("**Project files excluded by budget:**")
+            lines.append("**Other project files:**" if self.auto_targets else "**Project files excluded by budget:**")
             for p in excluded_project[:5]:
                 lines.append(f"- `{p}`")
             lines.append("")

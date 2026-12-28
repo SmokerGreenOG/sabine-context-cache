@@ -7,7 +7,7 @@ Create local SQLite snapshots, summaries and focused context packs for a project
 Download the wheel from [Releases](https://github.com/SmokerGreenOG/sabine-context-cache/releases) and install it in a virtual environment. From a source checkout, use `python -m pip install .` instead.
 
 ```sh
-python -m pip install project_context_cache_manager-1.3.0-py3-none-any.whl
+python -m pip install project_context_cache_manager-1.3.1-py3-none-any.whl
 context-cache init
 context-cache scan
 context-cache summarize
@@ -18,6 +18,26 @@ context-cache verify
 Run these commands from the project root. After edits, run `update` followed by `summarize`, `pack` and `verify`. Refresh the optional structure index first. Start reading at `.context-cache/skill-output/READ_FIRST.md`. Token counts are estimates unless a tokenizer is installed. They do not measure billed usage.
 
 Review ignore rules and project configuration before scanning. Keep `.context-cache/` private. Summaries and snippets may contain sensitive text. Verification checks cached paths and stored hashes. Run an update to discover new files.
+
+## Automatic Markdown selection in 1.3.1
+
+Use `context-cache refresh --compact --compression auto --auto-select --query "invoice server"`.
+For general and debug work, a short query can match a full path, basename,
+stem, indexed cache symbol or multiple path components in any order.
+An unresolved identifier also checks PIT symbols against cached file hashes.
+Strong matches come first, followed by corresponding tests and direct graph
+neighbors (up to 16 related files). Unresolved or broad queries with more
+than eight top matches retain standard ranking. Use `--focus` for exact PIT
+locations. Security reviews, other specialized modes and stable selection
+keep their existing coverage.
+
+With a strong match, the budget follows measured Markdown size plus 32 tokens
+rounded up to a 128-token boundary, within the configured default ceiling.
+An explicit `--max-tokens` overrides automatic sizing. If direct matches cannot
+fit, the command fails instead of silently omitting them. The budget applies
+to the pack only. Inspect the original reports for wider coverage.
+The bundled launcher enables selection by default via `auto_compress=True`.
+Use `--no-auto-select` to revert to ordinary ranking and sizing.
 
 ## Optional lossless transfers in 1.3.0
 

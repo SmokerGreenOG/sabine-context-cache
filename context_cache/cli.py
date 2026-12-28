@@ -86,6 +86,8 @@ def main(argv: list[str] | None = None, *, auto_compress: bool = False) -> int:
                             choices=["debug", "security", "refactor", "docs", "tests", "general"],
                             help="Task mode")
     pack_parser.add_argument("--query", "-q", default="", help="Search query")
+    pack_parser.add_argument("--auto-select", action=argparse.BooleanOptionalAction, default=auto_compress,
+                             help="Prioritize exact query targets and size Markdown to their local context")
     pack_parser.add_argument("--max-tokens", type=int, default=0, help="Token budget")
     pack_parser.add_argument("--format", "-f", default="markdown",
                             choices=["markdown", "json", "text"],
@@ -469,6 +471,7 @@ def cmd_pack(project_root: Path, args) -> None:
         mode=args.task,
         query=args.query,
         max_tokens=args.max_tokens,
+        auto_select=getattr(args, "auto_select", False),
         output_format=args.format,
         include_snippets=args.include_snippets,
         compact=getattr(args, "compact", False),
@@ -477,6 +480,9 @@ def cmd_pack(project_root: Path, args) -> None:
         graph_ready=getattr(args, "graph_ready", False),
     )
 
+    if builder.auto_targets:
+        print(f"Automatic selection: {len(builder.auto_targets)} direct matches, "
+              f"{result['file_count']} files, budget {result['budget_report']['budget']}")
     if getattr(args, "compression", None):
         from .compression import export
         scope = args.compression_scope or ("context" if args.command == "refresh" else "pack")
