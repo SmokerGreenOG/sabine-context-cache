@@ -1,5 +1,23 @@
 # Sabine Context Cache
 
+Build a local reading pack and refresh it after source edits.
+
+**First run** · Python 3.11+, pathspec installed by pip. From the source checkout in an activated environment run `python -m pip install .`. Then use the commands below in the [sample shop](https://github.com/SmokerGreenOG/SmokerGreenOG/blob/main/docs/WALKTHROUGH.md) or a fresh copy of a project you trust. PowerShell and POSIX shells use the same commands.
+
+```sh
+context-cache init
+context-cache scan
+context-cache summarize
+context-cache pack --query total --max-tokens 1500
+context-cache verify
+```
+
+The shop pack lists `Functions: total` under prices.py. After renaming the definition, run context-cache update, summarize and pack again. Read the newly generated pack because earlier versions can remain on disk.
+
+Keep local reports and caches private. To report a problem, include your OS, tool version and a sanitized reproducer. Run the linked example after changing the integration. See [LICENSE](LICENSE) for terms.
+
+[Choose a tool](https://github.com/SmokerGreenOG/SmokerGreenOG/blob/main/docs/ECOSYSTEM.md) · [Run the four-file example](https://github.com/SmokerGreenOG/SmokerGreenOG/blob/main/docs/WALKTHROUGH.md)
+
 Create local SQLite snapshots, summaries and focused context packs for a project. Requires Python 3.11 or later and pathspec. Works independently or with [Sabine Project Indexer](https://github.com/SmokerGreenOG/sabine-project-indexer).
 
 ## Quick start
